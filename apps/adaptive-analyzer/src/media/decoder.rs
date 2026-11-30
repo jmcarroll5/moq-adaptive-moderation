@@ -7,7 +7,6 @@ use bytes::Bytes;
 use ffmpeg_next as ffmpeg;
 use ffmpeg::format::context::StreamIo;
 use ffmpeg::media::Type;
-use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags};
 use ffmpeg::util::frame::video::Video;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -82,9 +81,7 @@ impl Read for FragmentReader {
 }
 
 /// Creates channels for encoded fragments and decoded frames, and starts ffmpeg decoder
-pub fn spawn_decoder(
-    init_segment: Vec<u8>,
-) -> (
+pub fn spawn_decoder(init_segment: Vec<u8>, ) -> (
     mpsc::Sender<EncodedFragment>,
     mpsc::Receiver<DecodedFrame>,
     tokio::task::JoinHandle<Result<()>>,
@@ -132,7 +129,6 @@ pub fn run_decoder(
     info!("FFmpeg video decoder initialized");
     info!("Video stream index={}, time base={}/{}", stream_index, time_base.numerator(), time_base.denominator());
 
-    let mut scaler: Option<(ffmpeg::format::Pixel, u32, u32, ScalingContext)> = None;
     let mut frame_count = 0u64;
 
     // Maps ffmpeg timestamps to MoQ objectIDs
@@ -173,18 +169,18 @@ pub fn run_decoder(
         match decoder.send_packet(&packet) {
             Ok(()) => {}
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
-                drain_frames(&mut decoder, &mut scaler, time_base, &frame_tx, &mut frame_count, &mut frame_sources)?;
+                drain_frames(&mut decoder, time_base, &frame_tx, &mut frame_count, &mut frame_sources)?;
                 decoder.send_packet(&packet).context("Failed to submit video packet")?;
             }
             Err(error) => return Err(error).context("Failed to submit video packet"),
         }
 
-        drain_frames(&mut decoder, &mut scaler, time_base, &frame_tx, &mut frame_count, &mut frame_sources)?;
+        drain_frames(&mut decoder, time_base, &frame_tx, &mut frame_count, &mut frame_sources)?;
     }
 
     // flush decoder when input ends
     decoder.send_eof().context("Failed to flush video decoder")?;
-    drain_frames(&mut decoder, &mut scaler, time_base, &frame_tx, &mut frame_count, &mut frame_sources)?;
+    drain_frames(&mut decoder, time_base, &frame_tx, &mut frame_count, &mut frame_sources)?;
 
     info!("Video decoder finished: {} frames decoded", frame_count);
     Ok(())
@@ -193,7 +189,6 @@ pub fn run_decoder(
 /// Retrieves decoded frames from ffmpeg and converts to rgb frames using convert_frame()
 fn drain_frames(
     decoder: &mut ffmpeg::decoder::Video,
-    scaler: &mut Option<(ffmpeg::format::Pixel, u32, u32, ScalingContext)>,
     time_base: ffmpeg::Rational,
     sender: &mpsc::Sender<DecodedFrame>,    //where to send decoded frame
     frame_count: &mut u64,  // number of decoded frames
@@ -209,17 +204,35 @@ fn drain_frames(
             Err(error) => return Err(error).context("Failed to receive decoded video frame"),
         }
 
-        let mut frame = convert_frame(&decoded, scaler, time_base)?;
-
         // map pts with original MoQ objectID
-        frame.source = decoded.pts().and_then(|pts| frame_sources.remove(&pts));
+        let source = decoded.pts().and_then(|pts| frame_sources.remove(&pts));
+
+        // Convert the presentation timestamp to microseconds
+        let pts_us = decoded.pts().and_then(|pts| {
+            let numerator = i128::from(time_base.numerator());
+            let denominator = i128::from(time_base.denominator());
+
+            if denominator == 0 {
+                return None;
+            }
+
+            let microseconds = i128::from(pts) * numerator * 1_000_000 / denominator;
+            i64::try_from(microseconds).ok()
+        });
+
+        let frame = DecodedFrame {
+            source,
+            pts_us,
+            frame: decoded,
+        };
+
 
         *frame_count += 1;
 
         if *frame_count <= 5 || (*frame_count).is_multiple_of(10) {
             info!(
                 "Decoded frame {}: {}x{}, pts_us={:?}, source={:?}",
-                *frame_count, frame.width, frame.height, frame.pts_us, frame.source
+                *frame_count, frame.frame.width(), frame.frame.height(), frame.pts_us, frame.source
             );
         } else {
             debug!("Decoded frame {}: pts_us={:?}, source={:?}", *frame_count, frame.pts_us, frame.source);
@@ -233,79 +246,4 @@ fn drain_frames(
     }
 
     Ok(())
-}
-
-/// convert ffmpeg frame to rgb frame
-fn convert_frame(
-    decoded: &Video,    //ffmpeg decoded video
-    scaler: &mut Option<(ffmpeg::format::Pixel, u32, u32, ScalingContext)>, //ffmpeg uses to convert frame
-    time_base: ffmpeg::Rational,    //ffmpeg converts time
-) -> Result<DecodedFrame> {
-    let width = decoded.width();
-    let height = decoded.height();
-    let format = decoded.format();
-
-    let needs_scaler = match scaler {
-        Some((current_format, current_width, current_height, _)) => {
-            *current_format != format || *current_width != width || *current_height != height
-        }
-        None => true,
-    };
-
-    if needs_scaler {
-        let context = ScalingContext::get(
-            format,
-            width,
-            height,
-            ffmpeg::format::Pixel::RGB24,
-            width,
-            height,
-            Flags::BILINEAR,
-        )
-            .context("Failed to initialize RGB conversion")?;
-
-        *scaler = Some((format, width, height, context));
-    }
-
-    let mut rgb_frame = Video::empty();
-
-    scaler.as_mut().context("RGB scaler not initialized")?.3
-        .run(decoded, &mut rgb_frame)
-        .context("Failed to convert frame to RGB24")?;
-
-    // do not copy padding
-    let row_bytes = (width as usize).checked_mul(3).context("Invalid RGB row size")?;
-    let total_bytes = row_bytes.checked_mul(height as usize).context("Invalid RGB frame size")?;
-    let stride = rgb_frame.stride(0);
-    let plane = rgb_frame.data(0);
-
-    let mut rgb = Vec::with_capacity(total_bytes);
-
-    for row in 0..height as usize {
-        let start = row * stride;
-        let end = start + row_bytes;
-        let pixels = plane.get(start..end).context("Invalid RGB plane layout")?;
-        rgb.extend_from_slice(pixels);
-    }
-
-    // convert pts to us
-    let pts_us = decoded.pts().and_then(|pts| {
-        let numerator = i128::from(time_base.numerator());
-        let denominator = i128::from(time_base.denominator());
-
-        if denominator == 0 {
-            return None;
-        }
-
-        let microseconds = i128::from(pts) * numerator * 1_000_000 / denominator;
-        i64::try_from(microseconds).ok()
-    });
-
-    Ok(DecodedFrame {
-        source: None,
-        width,
-        height,
-        pts_us,
-        rgb,
-    })
 }

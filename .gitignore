@@ -243,4 +243,7 @@ relay.log.*
 tools/perf-test.env
 .perf-test.env
 
+# Pretrained model weights
+apps/adaptive-analyzer/models/*.onnx
+
 .idea/

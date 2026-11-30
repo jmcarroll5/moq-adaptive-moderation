@@ -1,28 +1,40 @@
 use std::sync::Arc;
-use std::time::Duration;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use moqtail::model::common::tuple::{Tuple, TupleField};
 use moqtail::model::control::control_message::ControlMessage;
 use moqtail::model::control::publish::Publish;
-use moqtail::model::data::constant::DEFAULT_PUBLISHER_PRIORITY;
+use moqtail::model::common::location::Location;
+use moqtail::model::data::constant::{DEFAULT_PUBLISHER_PRIORITY, ObjectForwardingPreference, ObjectStatus};
 use moqtail::model::data::object::Object;
 use moqtail::model::data::subgroup_header::SubgroupHeader;
-use moqtail::model::data::subgroup_object::SubgroupObject;
 use moqtail::model::parameter::message_parameter::MessageParameter;
 use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, SendDataStream};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tracing::info;
+use crate::analysis::filter_metadata::FilterMetadata;
 
 const TRACK_NAME: &str = "filter";
 const TRACK_ALIAS: u64 = 1;
 const REQUEST_ID: u64 = 2;
-const TEST_INTERVAL: Duration = Duration::from_secs(1);
+const SUBGROUP_ID: u64 = 0;
 
-/// Registers the filter track and publishes test JSON messages.
-pub async fn run(connection: Arc<TransportConnection>, namespace: String) -> Result<()> {
+/// Represents the current group
+struct ActiveGroup {
+    group_id: u64,
+    stream: SendDataStream,
+    previous_object_id: Option<u64>,
+}
+
+/// Registers the filter track and publishes metadata from analyzer.
+pub async fn run(
+    connection: Arc<TransportConnection>,
+    namespace: String,
+    mut metadata_rx: mpsc::Receiver<FilterMetadata>,
+) -> Result<()> {
+
     let namespace_tuple = Tuple::from_utf8_path(&namespace);
 
     let publish = Publish::new(
@@ -53,52 +65,105 @@ pub async fn run(connection: Arc<TransportConnection>, namespace: String) -> Res
         Err(error) => anyhow::bail!("Failed waiting for filter PUBLISH response: {error:?}"),
     }
 
-    // Testing by sending objects
-    let mut group_id = 0u64;
-    loop {
-        let json = format!(r#"{{"type":"test","sequence":{group_id},"message":"Hello from Rust analyzer"}}"#);
 
-        send_test_object(&connection, group_id, json.clone()).await?;
-        info!("Published filter test object: group={group_id}, object=0, payload={json}");
+    let mut active_group: Option<ActiveGroup> = None;
 
-        group_id = group_id.checked_add(1).ok_or_else(|| anyhow::anyhow!("Filter group ID overflow"))?;
-        tokio::time::sleep(TEST_INTERVAL).await;
+    // Wait for filter metadata from the analyzer
+    while let Some(metadata) = metadata_rx.recv().await {
+        let group_id = metadata.group_id;
+        let object_id = metadata.object_id;
+
+        // Open a new stream when the group changes
+        if active_group.as_ref().map(|group| group.group_id) != Some(group_id) {
+
+            // Finish the previous group stream
+            if let Some(mut group) = active_group.take() {
+                anyhow::ensure!(group_id > group.group_id, "Received out-of-order metadata group");
+                group.stream.finish().await?;
+            }
+
+            // Open the new group stream
+            active_group = Some(ActiveGroup {
+                group_id,
+                stream: open_group_stream(&connection, group_id).await?,
+                previous_object_id: None,
+            });
+        }
+
+        let group = active_group.as_mut().context("No active filter group")?;
+
+        // Ensure objects are published in increasing order
+        if let Some(previous_id) = group.previous_object_id {
+            anyhow::ensure!(object_id > previous_id, "Received duplicate or out-of-order metadata object");
+        }
+
+        // Serialize and publish metadata
+        let payload = serde_json::to_vec(&metadata)?;
+        send_metadata_object(&mut group.stream, group_id, object_id, group.previous_object_id, payload).await?;
+
+        group.previous_object_id = Some(object_id);
+
+        info!(
+        "Published filter metadata: group={}, object={}, action={:?}, detections={}",
+        group_id, object_id, metadata.action, metadata.detections.len()
+    );
     }
+
+    // Finish the last group
+    if let Some(mut group) = active_group.take() {
+        group.stream.finish().await?;
+    }
+
+    info!("Filter metadata publisher finished");
+
+    Ok(())
 }
 
-async fn send_test_object(connection: &TransportConnection, group_id: u64, json: String) -> Result<()> {
+async fn open_group_stream(
+    connection: &TransportConnection,
+    group_id: u64,
+) -> Result<SendDataStream> {
+
+    // Open a unidirectional stream for the group
     let stream = Arc::new(Mutex::new(connection.open_uni().await?));
 
-    let header = SubgroupHeader::new_with_explicit_id(
+    let header = SubgroupHeader::new_fixed_zero_id(
         TRACK_ALIAS,
         group_id,
-        1,
         Some(DEFAULT_PUBLISHER_PRIORITY),
         true,
-        true,
+        false,
         true,
     );
 
-    let mut handler = SendDataStream::new(stream, HeaderInfo::Subgroup { header }).await?;
+    let handler = SendDataStream::new(stream, HeaderInfo::Subgroup { header }).await?;
+    Ok(handler)
+}
 
-    let subgroup_object = SubgroupObject {
-        object_id: 0,
+async fn send_metadata_object(
+    stream: &mut SendDataStream,
+    group_id: u64,
+    object_id: u64,
+    previous_object_id: Option<u64>,
+    payload: Vec<u8>,
+) -> Result<()> {
+
+    let object = Object {
+        track_alias: TRACK_ALIAS,
+        location: Location {
+            group: group_id,
+            object: object_id,
+        },
+        publisher_priority: DEFAULT_PUBLISHER_PRIORITY,
+        forwarding_preference: ObjectForwardingPreference::Subgroup,
+        subgroup_id: Some(SUBGROUP_ID),
+        status: ObjectStatus::Normal,
         properties: Some(vec![]),
-        object_status: None,
-        payload: Some(Bytes::from(json)),
+        payload: Some(Bytes::from(payload)),
     };
 
-    let object = Object::try_from_subgroup(
-        subgroup_object,
-        TRACK_ALIAS,
-        group_id,
-        Some(1),
-        Some(DEFAULT_PUBLISHER_PRIORITY),
-        DEFAULT_PUBLISHER_PRIORITY,
-    )?;
+    stream.send_object(&object, previous_object_id).await?;
+    stream.flush().await?;
 
-    handler.send_object(&object, None).await?;
-    handler.flush().await?;
-    handler.finish().await?;
     Ok(())
 }

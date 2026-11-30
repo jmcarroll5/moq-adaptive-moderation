@@ -16,8 +16,24 @@ pub struct EncodedFragment {
 
 pub struct DecodedFrame {
     pub source: Option<VideoObjectId>,
-    pub width: u32,
-    pub height: u32,
     pub pts_us: Option<i64>,
-    pub rgb: Vec<u8>,
+    pub frame: ffmpeg_next::util::frame::video::Video,
+}
+
+pub struct PreparedFrame<'a> {
+    pub source: Option<VideoObjectId>,
+    pub pts_us: Option<i64>,
+    pub letterbox: Letterbox,
+    pub input: &'a [f32],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Letterbox {
+    pub source_width: u32,
+    pub source_height: u32,
+    pub input_width: u32,
+    pub input_height: u32,
+    pub scale: f32,
+    pub pad_x: u32,
+    pub pad_y: u32,
 }

@@ -3,9 +3,11 @@ mod stats;
 mod moq;
 mod media;
 mod analysis;
+mod adaptation;
 
 use anyhow::Result;
 use clap::Parser;
+use tokio::sync::mpsc;
 use cli::Cli;
 use moq::connection::MoqConnection;
 use moq::subscriber::SubscribeConfig;
@@ -14,7 +16,7 @@ use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 use moq::catalog::retrieve_video_init_segment;
 
 use moq::publisher;
-
+use analysis::filter_metadata::FilterMetadata;
 use crate::media::decoder;
 
 #[tokio::main]
@@ -30,38 +32,42 @@ async fn main() -> Result<()> {
   let init_segment = retrieve_video_init_segment(&connection, &cli.namespace, &cli.track_name).await?;
   info!("Retrieved initialization segment: {} bytes", init_segment.len());
 
+  // Create channel for sending filter metadata from the analyzer to the publisher
+  let (metadata_tx, metadata_rx) = mpsc::channel::<FilterMetadata>(32);
+
   // filter track
   let publishing_connection = connection.connection.clone();
   let publishing_namespace = cli.namespace.clone();
 
   // run the publisher concurrently
   let publisher_task = tokio::spawn(async move {
-    if let Err(error) = publisher::run(publishing_connection, publishing_namespace).await {
-      tracing::error!("Filter publisher failed: {error:#}");
-    }
+    publisher::run(publishing_connection, publishing_namespace, metadata_rx).await
   });
 
   // initialize and run the decoder
   let (fragment_tx, frame_rx, decoder_task) = decoder::spawn_decoder(init_segment);
 
   // start analyzer
-  let analysis_task = tokio::spawn(analysis::run(frame_rx));
+  let analysis_task = tokio::task::spawn_blocking(move || { analysis::runner::run(frame_rx, metadata_tx)});
 
   //subscribe to the video track
   let config = SubscribeConfig::for_video(cli.namespace, cli.track_name, cli.delivery_mode, cli.duration);
   let subscription_result = moq::subscriber::run(connection, config, fragment_tx).await;
 
-  // Stop filtered publisher when the video subscription ends
-  publisher_task.abort();
-  let _ = publisher_task.await;
-
-  // wait for decoder and analyzer to finish
+  // Wait for the decoder to finish processing remaining video fragments
   let decoder_result = decoder_task.await?;
-  analysis_task.await?;
 
-  // check for errors
+  // Wait for the analyzer to finish processing remaining decoded frames
+  let analysis_result = analysis_task.await?;
+
+  // Wait for the publisher to finish sending remaining filter metadata
+  let publisher_result = publisher_task.await?;
+
+  // Check for errors
   subscription_result?;
   decoder_result?;
+  analysis_result?;
+  publisher_result?;
 
   Ok(())
 }
