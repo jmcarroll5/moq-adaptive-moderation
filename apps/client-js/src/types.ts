@@ -36,7 +36,7 @@ export interface Presets {
 }
 
 export type PublishStatus = 'idle' | 'connecting' | 'publishing' | 'error';
-export type SourceKind = 'camera' | 'screen' | 'test';
+export type SourceKind = 'camera' | 'screen' | 'test' | 'file';
 
 export interface SourceState {
   kind: SourceKind;
@@ -45,4 +45,7 @@ export interface SourceState {
   unavailableReason?: string;
   embedTimestamp: boolean;
   stream?: MediaStream;
+  file?: File;
 }
+
+export type PlaybackMode = 'normal' | 'filtered';

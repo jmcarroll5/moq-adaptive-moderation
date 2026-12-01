@@ -14,7 +14,7 @@ pub fn run(
 ) -> Result<()> {
 
     // Select and load the initial model
-    let config = &MODELS[0];
+    let config = &MODELS[3];
     let mut session = yolo26::load_gpu(config)?;
     let mut preprocessor = Preprocessor::new();
 

@@ -20,7 +20,7 @@ import { Player } from '@/lib/player';
 import { Publisher } from '@/lib/publisher';
 import { Tuple, type CMSFTrack } from 'moqtail';
 import MSEBuffer from '@/lib/buffer';
-import type { Track, Status, SourceState, SourceKind, PublishStatus } from '@/types';
+import type { Track, Status, SourceState, SourceKind, PublishStatus, PlaybackMode } from '@/types';
 import { Header } from '@/components/Header';
 import { Sidebar } from '@/components/Sidebar';
 import { VideoPlayer } from '@/components/VideoPlayer';
@@ -69,6 +69,7 @@ const DEFAULT_SOURCES: SourceState[] = [
   { kind: 'camera', enabled: false, available: false, embedTimestamp: false },
   { kind: 'screen', enabled: false, available: false, embedTimestamp: false },
   { kind: 'test', enabled: false, available: true, embedTimestamp: true },
+  { kind: 'file', enabled: false, available: false, embedTimestamp: false },
 ];
 
 export function App() {
@@ -81,9 +82,13 @@ export function App() {
   const [selectedAudio, setSelectedAudio] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  //filtered state
+  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('normal');
+
   const playerRef = useRef<Player | null>(null);
   const bufferRef = useRef<MSEBuffer | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Tab state
   const [tab, setTab] = useState<Tab>('watch');
@@ -156,7 +161,7 @@ export function App() {
     }
   }, []);
 
-  const initializePlaybackSession = useCallback(async () => {
+  const initializePlaybackSession = useCallback(async (mode: PlaybackMode) => {
     if (!videoRef.current) return null;
 
     const qs = new URLSearchParams(window.location.search).get('logLevel');
@@ -173,6 +178,10 @@ export function App() {
     playerRef.current = player;
 
     const catalog = await player.initialize();
+
+    if (mode === 'filtered') {
+      await player.startFilterSubscription();
+    }
     const allTracks = sortTracks(catalog.getTracks());
     logger.info(
       'app',
@@ -181,14 +190,26 @@ export function App() {
     setTracks(allTracks);
 
     await player.attachMedia(videoRef.current);
-    bufferRef.current = new MSEBuffer(videoRef.current);
+
+    if (mode === 'normal') {
+      bufferRef.current = new MSEBuffer(videoRef.current);
+    } else {
+      if (!canvasRef.current) {
+        throw new Error('Canvas element not available');
+      }
+
+      player.attachFilterRenderer(canvasRef.current);
+    }
+
     logger.info('app', 'initializePlaybackSession: media attached, MSEBuffer created');
 
     return { player, allTracks };
   }, [relayUrl, namespace]);
 
-  const handleConnect = useCallback(async () => {
+  const handleConnect = useCallback(async (mode: PlaybackMode) => {
     if (!videoRef.current) return;
+
+    setPlaybackMode(mode)
     setStatus('connecting');
     setError(null);
     setTracks([]);
@@ -198,7 +219,7 @@ export function App() {
     await disposePlayer();
 
     try {
-      const session = await initializePlaybackSession();
+      const session = await initializePlaybackSession(mode);
       if (!session) return;
 
       const { player, allTracks } = session;
@@ -242,7 +263,7 @@ export function App() {
       await disposePlayer();
 
       try {
-        const session = await initializePlaybackSession();
+        const session = await initializePlaybackSession(playbackMode);
         if (!session) return;
 
         const { player } = session;
@@ -261,7 +282,7 @@ export function App() {
         await disposePlayer();
       }
     },
-    [disposePlayer, initializePlaybackSession],
+    [disposePlayer, initializePlaybackSession, playbackMode],
   );
 
   const handleTrackChange = useCallback(
@@ -283,6 +304,16 @@ export function App() {
     },
     [selectedVideo, selectedAudio, startPlayback],
   );
+
+  const handleFileChange = useCallback((file: File | undefined) => {
+    setPublishSources(prev =>
+      prev.map(source => {
+        if (source.kind !== 'file') return source;
+
+        return {...source, file, available: file !== undefined, enabled: file !== undefined};
+      }),
+    );
+  }, []);
 
   const handleSourceToggle = useCallback(async (kind: SourceKind, enabled: boolean) => {
     if (enabled) {
@@ -389,11 +420,16 @@ export function App() {
     isTestSource && publishStatus === 'publishing'
       ? (publisherRef.current?.testStream ?? null)
       : null;
+  const isFileSource = publishSources.some(s => s.kind === 'file' && s.enabled);
+  const fileStream =
+    isFileSource && publishStatus === 'publishing'
+      ? (publisherRef.current?.fileStream ?? null)
+      : null;
   const previewCameraStream = activeCameraStream ?? testStream;
   const showPreview =
     tab === 'publish' &&
     (publishStatus === 'publishing' || !!activeCameraStream || !!activeScreenStream) &&
-    (!!previewCameraStream || !!activeScreenStream);
+    (!!previewCameraStream || !!activeScreenStream || !!fileStream);
 
   return (
     <div className="flex h-dvh w-dvw flex-col bg-neutral-950 font-sans text-neutral-100 antialiased">
@@ -431,19 +467,30 @@ export function App() {
             onStop: handleStop,
             error: publishError,
             watchUrl: getWatchUrl(publishRelayUrl, publishNamespace),
+            onFileChange: handleFileChange,
           }}
         />
 
         {/* Main area */}
         {tab === 'watch' ? (
-          <VideoPlayer ref={videoRef} hasTracks={hasTracks} mode="watch" />
+          <VideoPlayer
+            ref={videoRef}
+            hasTracks={hasTracks}
+            mode="watch"
+            canvasRef={canvasRef}
+            showCanvas={playbackMode === 'filtered'}
+          />
         ) : showPreview ? (
           <main className="relative flex flex-1 flex-col items-center justify-center overflow-hidden bg-neutral-950 p-4 md:p-6">
             <div
               className="w-full overflow-hidden rounded-xl bg-black shadow-2xl shadow-black/60"
               style={{ aspectRatio: '16/9' }}
             >
-              <LocalPreview cameraStream={previewCameraStream} screenStream={activeScreenStream} />
+              <LocalPreview
+                cameraStream={previewCameraStream}
+                screenStream={activeScreenStream}
+                fileStream={fileStream}
+              />
             </div>
           </main>
         ) : (

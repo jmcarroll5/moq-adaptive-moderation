@@ -24,4 +24,14 @@ pub const MODELS: &[ModelConfig] = &[
         filename: "yolo26m-objv1-150.onnx",
         input_size: 640,
     },
+    ModelConfig {
+        name: "yolo26l",
+        filename: "yolo26l-objv1-150.onnx",
+        input_size: 640,
+    },
+    ModelConfig {
+        name: "yolo26x",
+        filename: "yolo26x-objv1-150.onnx",
+        input_size: 640,
+    },
 ];

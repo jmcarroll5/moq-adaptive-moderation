@@ -18,7 +18,7 @@ import { useState, useRef, useEffect } from 'preact/hooks';
 import type { ComponentChildren } from 'preact';
 import { cn } from '@/lib/utils';
 import { LuChevronDown, LuCheck, LuLoader } from 'react-icons/lu';
-import type { Track, Status, Presets } from '@/types';
+import type { Track, Status, Presets, PlaybackMode } from '@/types';
 import presets from '@/presets.json';
 import { PublisherPanel, type PublisherPanelProps } from './PublisherPanel';
 
@@ -350,7 +350,7 @@ export interface SidebarProps {
   tracks: Track[];
   selectedVideo: string | null;
   selectedAudio: string | null;
-  onConnect: () => void;
+  onConnect: (mode: PlaybackMode) => void;
   onTrackChange: (track: Track, checked: boolean) => void;
   error: string | null;
   // Tab
@@ -400,7 +400,7 @@ export function Sidebar({
             className="space-y-3 border-b border-white/6 p-4"
             onSubmit={e => {
               e.preventDefault();
-              if (!isBusy && relayUrl && namespace) onConnect();
+              if (!isBusy && relayUrl && namespace) onConnect('normal');
             }}
           >
             {presets.relays.length > 0 && (
@@ -446,6 +446,16 @@ export function Sidebar({
               )}
               {status === 'connecting' ? 'Connecting…' : 'Connect'}
             </button>
+            {/*filtered connection button*/}
+            <button
+              type="button"
+              disabled={isBusy || !relayUrl || !namespace}
+              onClick={() => onConnect('filtered')}
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-blue-500/40 bg-blue-600/10 px-3 py-2 text-sm font-medium text-blue-400 transition-colors hover:bg-blue-600/20 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Connect (Filtered)
+            </button>
+
             {status === 'error' && error && (
               <p className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 text-xs leading-relaxed text-red-400">
                 {error}

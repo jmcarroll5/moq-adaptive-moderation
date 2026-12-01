@@ -19,6 +19,7 @@ import { useEffect, useRef } from 'preact/hooks';
 interface LocalPreviewProps {
   cameraStream: MediaStream | null;
   screenStream: MediaStream | null;
+  fileStream: MediaStream | null;
 }
 
 function PreviewVideo({
@@ -54,7 +55,16 @@ function PreviewVideo({
   );
 }
 
-export function LocalPreview({ cameraStream, screenStream }: LocalPreviewProps) {
+export function LocalPreview({ cameraStream, screenStream, fileStream }: LocalPreviewProps) {
+
+  if (fileStream && !cameraStream && !screenStream) {
+    return (
+      <div className="h-full w-full overflow-hidden rounded-xl bg-black">
+        <PreviewVideo stream={fileStream} className="h-full w-full" label="file" />
+      </div>
+    );
+  }
+
   const hasBoth = !!cameraStream && !!screenStream;
   const hasEither = !!cameraStream || !!screenStream;
 

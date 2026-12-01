@@ -17,6 +17,7 @@
 import { cn } from '@/lib/utils';
 import { forwardRef } from 'preact/compat';
 import { LuSun, LuPlay, LuCircleDot } from 'react-icons/lu';
+import type { Ref } from 'preact';
 
 const GITHUB_REPO = 'moqtail/moqtail';
 
@@ -157,8 +158,10 @@ export const VideoPlayer = forwardRef<
   {
     hasTracks: boolean;
     mode?: 'watch' | 'publish';
+    canvasRef?: Ref<HTMLCanvasElement>;
+    showCanvas?: boolean;
   }
->(({ hasTracks, mode = 'watch' }, videoRef) => {
+>(({ hasTracks, mode = 'watch', canvasRef, showCanvas = false }, videoRef) => {
   const showPublishIdle = mode === 'publish' && !hasTracks;
   const showWatchIdle = mode === 'watch' && !hasTracks;
 
@@ -166,13 +169,22 @@ export const VideoPlayer = forwardRef<
     <main className="relative flex flex-1 flex-col items-center justify-center overflow-hidden bg-neutral-950 p-4 md:p-6">
       <video
         ref={videoRef}
-        controls
+        controls={!showCanvas}
         className={cn(
           'w-full overflow-hidden rounded-xl bg-black shadow-2xl shadow-black/60 transition-opacity duration-300',
-          hasTracks && mode === 'watch' ? 'opacity-100' : 'pointer-events-none opacity-0',
+          hasTracks && mode === 'watch' && !showCanvas ? 'opacity-100' : 'pointer-events-none opacity-0',
         )}
         style={{ aspectRatio: '16/9' }}
       />
+      {canvasRef && (
+        <canvas
+          ref={canvasRef}
+          className={cn(
+            'pointer-events-none absolute inset-0 z-10 h-full w-full object-contain',
+            showCanvas && hasTracks && mode === 'watch' ? 'block' : 'hidden',
+          )}
+        />
+      )}
       {showPublishIdle && <PublishIdleCard />}
       {showWatchIdle && <WatchIdleCard />}
     </main>

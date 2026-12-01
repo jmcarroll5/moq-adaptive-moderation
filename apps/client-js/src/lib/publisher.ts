@@ -28,6 +28,7 @@ import {
 import { CMAFMuxer } from './cmaf-muxer';
 import { logger } from './logger';
 import type { SourceState, PublishStatus } from '../types';
+import { VideoFileSource } from './videoFileSource';
 
 // H.264 High Profile Level 4.0 — resolution and bitrate set at runtime from track settings
 const CAMERA_ENCODER_CONFIG_BASE: Omit<VideoEncoderConfig, 'width' | 'height' | 'bitrate'> = {
@@ -59,6 +60,13 @@ const TEST_ENCODER_CONFIG: VideoEncoderConfig = {
   avc: { format: 'avc' },
 };
 
+const FILE_ENCODER_CONFIG_BASE: Omit<VideoEncoderConfig, 'width' | 'height'> = {
+  codec: 'avc1.640028',
+  framerate: 20,
+  bitrate: 10_000_000,
+  latencyMode: 'realtime',
+  avc: { format: 'avc' },
+};
 const CATALOG_INTERVAL_MS = 1000;
 
 function toBase64(bytes: Uint8Array): string {
@@ -103,6 +111,9 @@ export class Publisher {
   private cmsf: CMSF = { version: 'draft-01', tracks: [] };
   private startTimestamp = 0;
 
+  private fileSource: VideoFileSource | null = null;
+  public fileStream: MediaStream | null = null;
+
   constructor(private config: PublisherConfig) {}
 
   async start(): Promise<void> {
@@ -122,13 +133,25 @@ export class Publisher {
       this.catalogChannel = await this.setupTrack(namespace, 'catalog');
 
       const videoSources = sources.filter(
-        s => s.enabled && ['camera', 'screen', 'test'].includes(s.kind),
+        s => s.enabled && ['camera', 'screen', 'test', 'file'].includes(s.kind),
       );
+
+      const fileConfig = videoSources.find(s => s.kind === 'file');
+
+      if (fileConfig) {
+        if (!fileConfig.file) {
+          throw new Error('No video file selected');
+        }
+
+        this.fileSource = new VideoFileSource();
+        this.fileStream = await this.fileSource.start(fileConfig.file);
+      }
+
       logger.info('publisher', `sources: video=[${videoSources.map(s => s.kind).join(',')}]`);
 
       // Create a dedicated MOQ track + encoder + muxer for each video source
       for (const src of videoSources) {
-        const kind = src.kind as 'camera' | 'screen' | 'test';
+        const kind = src.kind;
         let cfg: VideoEncoderConfig;
 
         if (kind === 'screen') {
@@ -140,6 +163,12 @@ export class Publisher {
           cfg = { ...SCREEN_ENCODER_CONFIG, width: w, height: h };
         } else if (kind === 'test') {
           cfg = TEST_ENCODER_CONFIG;
+        } else if (kind === 'file') {
+          cfg = {
+            ...FILE_ENCODER_CONFIG_BASE,
+            width: this.fileSource!.width,
+            height: this.fileSource!.height,
+          };
         } else {
           // Use native camera resolution; bitrate scales with pixel count
           const track = src.stream?.getVideoTracks()[0];
@@ -175,13 +204,15 @@ export class Publisher {
 
       // Start per-source pipelines
       for (const src of videoSources) {
-        const kind = src.kind as 'camera' | 'screen' | 'test';
+        const kind = src.kind;
         if (kind === 'test') {
           this.startTestSource(namespace.join('/'));
         } else if (kind === 'camera' && src.stream) {
           this.startCameraSource(src.stream, src.embedTimestamp ?? false);
         } else if (kind === 'screen' && src.stream) {
           this.startScreenSource(src.stream, src.embedTimestamp ?? false);
+        } else if (kind === 'file' && this.fileStream) {
+          this.startFileSource(this.fileStream);
         }
       }
 
@@ -219,6 +250,10 @@ export class Publisher {
 
     for (const { stop } of this.videoProcessors) stop();
     this.videoProcessors = [];
+
+    this.fileSource?.stop();
+    this.fileSource = null;
+    this.fileStream = null;
 
     for (const { encoder, channel } of this.videoTracks.values()) {
       try {
@@ -474,6 +509,64 @@ export class Publisher {
       frameCount++;
     });
     this.videoProcessors.push(p);
+  }
+
+  private startFileSource(stream: MediaStream): void {
+    const state = this.videoTracks.get('file');
+    const track = stream.getVideoTracks()[0];
+    if (!state || !track)
+      return;
+
+    const fps = state.config.framerate ?? 10;
+    const frameIntervalUs = 1_000_000 / fps;
+    const keyframeIntervalUs = 2_000_000;
+
+    let firstTimestampUs: number | null = null;
+    let lastInterval = -1;
+    let lastKeyframeUs = -keyframeIntervalUs;
+
+    const processor = this.makeTrackReader(track, frame => {
+      try {
+        if (this.stopped)
+          return;
+
+        if (firstTimestampUs === null) {
+          firstTimestampUs = frame.timestamp;
+        }
+
+        const elapsedUs = frame.timestamp - firstTimestampUs;
+        // Determine which output frame interval this frame belongs to
+        const interval = Math.floor(elapsedUs / frameIntervalUs);
+
+        // Only encode one frame per interval
+        if (interval <= lastInterval)
+          return;
+
+        lastInterval = interval;
+
+        const timestamp = Math.round(interval * frameIntervalUs);
+
+        const isKey = (timestamp - lastKeyframeUs) >= keyframeIntervalUs;
+
+        if (isKey)
+          lastKeyframeUs = timestamp;
+
+        const output = new VideoFrame(frame, {
+          timestamp,
+          duration: Math.round(frameIntervalUs),
+        });
+
+        try {
+          state.encoder.encode(output, { keyFrame: isKey });
+        } finally {
+          output.close();
+        }
+      } finally {
+        frame.close();
+      }
+    });
+
+    this.videoProcessors.push(processor);
   }
 
   private startTestSource(namespace: string): void {

@@ -78,6 +78,10 @@ const SOURCE_META: Record<SourceKind, { label: string; icon: ComponentChildren }
     label: 'Test Source',
     icon: <LuTerminal className="h-4 w-4" />,
   },
+  file: {
+    label: 'Video File',
+    icon: <LuMonitor className="h-4 w-4" />,
+  },
 };
 
 function SourceRow({
@@ -245,6 +249,7 @@ export interface PublisherPanelProps {
   onStop: () => void;
   error: string | null;
   watchUrl: string;
+  onFileChange: (file: File | undefined) => void;
 }
 
 export function PublisherPanel({
@@ -261,6 +266,7 @@ export function PublisherPanel({
   onStop,
   error,
   watchUrl,
+  onFileChange,
 }: PublisherPanelProps) {
   const isConnecting = publishStatus === 'connecting';
   const isPublishing = publishStatus === 'publishing';
@@ -309,6 +315,20 @@ export function PublisherPanel({
             />
           ))}
         </div>
+      </Field>
+
+      {/* Video File */}
+      <Field label="Video File">
+        <input
+          type="file"
+          accept="video/mp4"
+          disabled={isActive}
+          className={inputCls}
+          onChange={event => {
+            const file = event.currentTarget.files?.[0];
+            onFileChange(file);
+          }}
+        />
       </Field>
 
       {/* Go Live / Stop */}

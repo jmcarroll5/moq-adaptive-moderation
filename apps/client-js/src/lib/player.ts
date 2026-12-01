@@ -26,6 +26,7 @@ import {
 import { MOQtailClient } from 'moqtail/client';
 import { CMSFCatalog, RequestError } from 'moqtail/model';
 import { logger } from '@/lib/logger';
+import { FilterSession } from '@/lib/filter/filterSession';
 
 interface MOQStreamStruct {
   trackName: string;
@@ -68,6 +69,7 @@ export class Player {
   #mse?: MediaSource;
   #streams: MOQStreamStruct[] = [];
   #options: Required<PlayerOptions>;
+  #filterSession = new FilterSession();
 
   constructor(options: Partial<PlayerOptions> = {}) {
     this.#options = { ...DefaultOptions, ...options };
@@ -106,6 +108,13 @@ export class Player {
   }
 
   async dispose() {
+    // Stop  filter subscription
+    try {
+      await this.#filterSession.stop();
+    } catch (error) {
+      console.warn('[Filter] Cleanup failed', error);
+    }
+
     // Unsubscribe from all active streams
     await Promise.all(this.#streams.map(s => this.unsubscribe(s.requestId)));
 
@@ -168,6 +177,11 @@ export class Player {
     if (!this.client) throw new Error('MOQProcessor not initialized');
     if (!this.#element) throw new Error('Media element not attached');
     if (this.#streams.length === 0) throw new Error('No active media streams to start');
+
+    const isFiltered = this.#filterSession.isActive;
+
+    this.#filterSession.startFrameMatching(this.#element);
+    this.#filterSession.startDelayedPlayback(this.#element);
 
     logger.info(
       'player',
@@ -339,7 +353,7 @@ export class Player {
             }
 
             // Check the buffered amount
-            if (sourceBuffer.buffered.length > 0 && !kickStarted) {
+            if (!isFiltered && sourceBuffer.buffered.length > 0 && !kickStarted) {
               const minStart = sourceBuffer.buffered.start(0);
               const maxEnd = sourceBuffer.buffered.end(sourceBuffer.buffered.length - 1);
               const bufferDuration = maxEnd - minStart;
@@ -570,6 +584,18 @@ export class Player {
     logger.info('player', `unsubscribe: "${struct.trackName}" requestId=${requestId}`);
     await this.client.unsubscribe(struct.requestId);
     this.#streams.splice(index, 1);
+  }
+
+  attachFilterRenderer(canvas: HTMLCanvasElement): void {
+    this.#filterSession.attachRenderer(canvas);
+  }
+
+  async startFilterSubscription(): Promise<void> {
+    if (!this.client) {
+      throw new Error('MOQProcessor not initialized');
+    }
+
+    await this.#filterSession.start(this.client, this.#options.namespace);
   }
 }
 

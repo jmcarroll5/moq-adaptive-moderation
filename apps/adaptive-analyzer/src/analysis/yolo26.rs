@@ -9,7 +9,7 @@ use crate::media::frame::{PreparedFrame, Letterbox};
 use super::model::{ModelConfig, MODELS_DIR};
 
 const GUN_CLASS_ID: f32 = 144.0;
-const CONFIDENCE_THRESHOLD: f32 = 0.25;
+const CONFIDENCE_THRESHOLD: f32 = 0.10;
 
 #[derive(Debug)]
 pub struct Detection {
@@ -60,6 +60,14 @@ fn postprocess(predictions: &[f32], letterbox: &Letterbox) -> Vec<Detection> {
         if !prediction.iter().all(|value| value.is_finite()) {
             continue;
         }
+
+        // if confidence >= 0.10 {
+        //     println!(
+        //         "Prediction: class={}, confidence={:.4}",
+        //         class_id,
+        //         confidence
+        //     );
+        // }
 
         if class_id != GUN_CLASS_ID || confidence < CONFIDENCE_THRESHOLD {
             continue;
