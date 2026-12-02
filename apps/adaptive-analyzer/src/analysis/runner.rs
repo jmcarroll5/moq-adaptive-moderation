@@ -1,8 +1,8 @@
 use tokio::sync::mpsc;
 use tracing::info;
 use anyhow::Result;
-use crate::analysis::model::MODELS;
 use crate::analysis::yolo26;
+use crate::models::manager::ModelManager;
 use crate::media::frame::DecodedFrame;
 use std::time::Instant;
 use super::filter_metadata::{FilterMetadata, FilterAction, DetectionBox};
@@ -11,20 +11,29 @@ use super::preprocessor::Preprocessor;
 pub fn run(
     mut frame_rx: mpsc::Receiver<DecodedFrame>,
     metadata_tx: mpsc::Sender<FilterMetadata>,
+    mut manager: ModelManager,
 ) -> Result<()> {
 
     // Select and load the initial model
-    let config = &MODELS[3];
-    let mut session = yolo26::load_gpu(config)?;
     let mut preprocessor = Preprocessor::new();
 
-    info!("Analyzer started with model: {}", config.name);
+    info!("Analyzer started with model: {}", manager.active_model().config.name);
 
     let mut count = 0u64;
 
     // Receive decoded frames until the channel closes
     while let Some(frame) = frame_rx.blocking_recv() {
+        //test switching by changing models every 100 frames
+        if count > 0 && count % 100 == 0 {
+            if !manager.upgrade() {
+                manager.switch_model("yolo26n")?;
+            }
+        }
+        
         let total_start = Instant::now();
+
+        let model = manager.active_model();
+        let config = model.config;
 
         // Prepare the decoded frame for model inference
         let start = Instant::now();
@@ -36,7 +45,7 @@ pub fn run(
         let pts_us = prepared.pts_us;
 
         // Run model inference and postprocessing
-        let detections = yolo26::detect(&mut session, prepared)?;
+        let detections = yolo26::detect(&mut model.session, prepared)?;
 
         let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 

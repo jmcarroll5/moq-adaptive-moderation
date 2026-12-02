@@ -1,12 +1,11 @@
 // Loads YOLO26 models, runs inference, and postprocesses predictions.
-use anyhow::{Context, Result, bail};
-use ort::{ep, session::Session};
+use anyhow::{Result, bail};
+use ort::session::Session;
 use ort::value::TensorRef;
 use std::time::Instant;
 use tracing::debug;
 
 use crate::media::frame::{PreparedFrame, Letterbox};
-use super::model::{ModelConfig, MODELS_DIR};
 
 const GUN_CLASS_ID: f32 = 144.0;
 const CONFIDENCE_THRESHOLD: f32 = 0.10;
@@ -18,28 +17,6 @@ pub struct Detection {
     pub width: f32,
     pub height: f32,
     pub confidence: f32,
-}
-
-pub fn load_cpu(config: &ModelConfig) -> Result<Session> {
-    load_model(config, ep::CPU::default().build())
-}
-
-pub fn load_gpu(config: &ModelConfig) -> Result<Session> {
-    load_model(config, ep::CUDA::default().build().error_on_failure())
-}
-
-fn load_model(config: &ModelConfig, provider: ep::ExecutionProviderDispatch) -> Result<Session> {
-    let path = format!("{}/{}", MODELS_DIR, config.filename);
-
-    let environment = ort::init().build().context("Failed to initialize ONNX Runtime")?;
-
-    let session = Session::builder(&environment)?
-        .with_execution_providers([provider])
-        .map_err(|error| anyhow::anyhow!("{error}"))?
-        .commit_from_file(&path)
-        .with_context(|| format!("Failed to load ONNX model: {path}"))?;
-
-    Ok(session)
 }
 
 /// Gets detection boxes from the inference output.
@@ -130,18 +107,4 @@ pub fn detect(session: &mut Session, frame: PreparedFrame<'_>) -> Result<Vec<Det
     );
 
     Ok(detections)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::analysis::model::MODELS;
-
-    #[test]
-    fn loads_yolo26n() -> Result<()> {
-        let _session = load_gpu(&MODELS[0])?;
-        std::thread::sleep(std::time::Duration::from_secs(5));
-
-        Ok(())
-    }
 }

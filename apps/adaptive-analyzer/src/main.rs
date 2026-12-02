@@ -4,6 +4,7 @@ mod moq;
 mod media;
 mod analysis;
 mod adaptation;
+mod models;
 
 use anyhow::Result;
 use clap::Parser;
@@ -19,6 +20,9 @@ use moq::publisher;
 use analysis::filter_metadata::FilterMetadata;
 use crate::media::decoder;
 
+use crate::models::config::MODELS;
+use crate::models::manager::ModelManager;
+
 #[tokio::main]
 async fn main() -> Result<()> {
   init_logging();
@@ -27,6 +31,13 @@ async fn main() -> Result<()> {
   let cli = Cli::parse();
   info!("Starting adaptive analyzer: server={}, namespace={}, track={}", cli.server, cli.namespace, cli.track_name);
   let connection = MoqConnection::establish(&cli.server, cli.no_cert_validation, cli.transport).await?;
+
+  // initialize model manager
+  let manager = tokio::task::spawn_blocking(|| {
+    // let configs = [MODELS[0], MODELS[1], MODELS[2]];
+    // ModelManager::new(&configs, "yolo26m")
+    ModelManager::new(MODELS, "yolo26n")
+  }).await??;
 
   // read catalog
   let init_segment = retrieve_video_init_segment(&connection, &cli.namespace, &cli.track_name).await?;
@@ -48,7 +59,7 @@ async fn main() -> Result<()> {
   let (fragment_tx, frame_rx, decoder_task) = decoder::spawn_decoder(init_segment);
 
   // start analyzer
-  let analysis_task = tokio::task::spawn_blocking(move || { analysis::runner::run(frame_rx, metadata_tx)});
+  let analysis_task = tokio::task::spawn_blocking(move || { analysis::runner::run(frame_rx, metadata_tx, manager)});
 
   //subscribe to the video track
   let config = SubscribeConfig::for_video(cli.namespace, cli.track_name, cli.delivery_mode, cli.duration);
