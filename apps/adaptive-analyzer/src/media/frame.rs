@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use std::time::Instant;
 
 /// An object from MoQ track
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -12,11 +13,14 @@ pub struct VideoObjectId {
 pub struct EncodedFragment {
     pub source: VideoObjectId,
     pub payload: Bytes,
+    pub received_at: Instant,
 }
 
 pub struct DecodedFrame {
     pub source: Option<VideoObjectId>,
     pub pts_us: Option<i64>,
+    pub received_at: Option<Instant>,
+    pub decoded_at: Instant,
     pub frame: ffmpeg_next::util::frame::video::Video,
 }
 

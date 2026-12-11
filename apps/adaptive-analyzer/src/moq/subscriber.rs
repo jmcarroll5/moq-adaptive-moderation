@@ -30,9 +30,11 @@ use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::RecvDataStream;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 use tracing::{debug, error, info};
+use std::time::Instant;
+use crate::monitoring::performance::PerformanceMonitor;
 
 const VIDEO_REQUEST_ID: u64 = 4;
 
@@ -168,7 +170,12 @@ async fn send_joining_fetch(
   Ok(())
 }
 
-pub async fn run(moq: MoqConnection, config: SubscribeConfig, fragment_tx: mpsc::Sender<EncodedFragment>) -> Result<()> {
+pub async fn run(
+    moq: MoqConnection,
+    config: SubscribeConfig,
+    fragment_tx: mpsc::Sender<EncodedFragment>,
+    monitor: Arc<Mutex<PerformanceMonitor>>,
+) -> Result<()> {
   // Keep `moq` alive for the whole function: its control stream carries only
   // SETUP now, but must stay open for the session's lifetime. Subscriptions use
   // their own bidi request streams; objects arrive on uni streams.
@@ -237,7 +244,7 @@ pub async fn run(moq: MoqConnection, config: SubscribeConfig, fragment_tx: mpsc:
   let result = match config.delivery_mode {
     DeliveryMode::Datagram => receive_datagrams(&connection, track_alias, config.duration).await,
     DeliveryMode::Subgroup => {
-      receive_streams(&connection, track_alias, extra_alias, config.duration, fragment_tx).await
+      receive_streams(&connection, track_alias, extra_alias, config.duration, fragment_tx, monitor).await
     }
   };
   drop(request_streams);
@@ -280,24 +287,13 @@ async fn receive_datagrams(
                 continue;
               }
 
-              let sequence_ok = stats.record_object(obj.group_id, obj.object_id);
+              stats.record_object(obj.group_id, obj.object_id);
 
-              if should_log(stats.total_received) || !sequence_ok {
-                info!(
-                  "Received datagram {}: group={}, object={}, size={} bytes, elapsed={}ms, seq={}",
-                  stats.total_received,
-                  obj.group_id,
-                  obj.object_id,
-                  obj.payload.as_ref().map_or(0, |p| p.len()),
-                  stats.elapsed_ms(),
-                  if sequence_ok { "OK" } else { "GAP" }
-                );
-              } else {
-                debug!(
-                  "Received datagram {}: group={}, object={}, seq=OK",
-                  stats.total_received, obj.group_id, obj.object_id
-                );
-              }
+              debug!(
+                "Received datagram {}: group={}, object={}, seq=OK",
+                stats.total_received, obj.group_id, obj.object_id
+              );
+
             }
             Err(e) => {
               error!("Failed to parse datagram: {:?}", e);
@@ -337,6 +333,7 @@ async fn receive_streams(
   extra_alias: Option<(String, u64)>,
   duration: u64,
   fragment_tx: mpsc::Sender<EncodedFragment>,
+  monitor: Arc<Mutex<PerformanceMonitor>>,
 ) -> Result<()> {
   info!("Listening for incoming streams...");
 
@@ -365,27 +362,18 @@ async fn receive_streams(
             let (next_handler, object) = handler.next_object().await;
             match object {
               Some(obj) => {
-                let sequence_ok = stats.record_object(obj.location.group, obj.location.object);
+                let received_at = Instant::now();
+                stats.record_object(obj.location.group, obj.location.object);
                 let label = alias_to_label
                   .get(&obj.track_alias)
                   .map(|s| s.as_str())
                   .unwrap_or("unknown");
 
-                if should_log(stats.total_received) || !sequence_ok {
-                  info!(
-                    "Received object {}: track={} group={}, object={}, seq={}",
-                    stats.total_received,
-                    label,
-                    obj.location.group,
-                    obj.location.object,
-                    if sequence_ok { "OK" } else { "GAP" }
-                  );
-                } else {
-                  debug!(
-                    "Received object {}: track={} group={}, object={}",
-                    stats.total_received, label, obj.location.group, obj.location.object
-                  );
-                }
+                debug!(
+                  "Received object {}: track={} group={}, object={}",
+                  stats.total_received, label, obj.location.group, obj.location.object
+                );
+
                 // Forward video fragments to the decoder.
                 if obj.track_alias == primary_alias {
                   if let Some(payload) = obj.payload {
@@ -396,7 +384,9 @@ async fn receive_streams(
                           object_id: obj.location.object,
                         },
                         payload,
+                        received_at,
                       };
+                      monitor.lock().unwrap().record_received();
 
                       fragment_tx.send(fragment).await?;
                     }
@@ -435,8 +425,4 @@ async fn receive_streams(
   );
 
   Ok(())
-}
-
-pub fn should_log(index: u64) -> bool {
-  index < 5 || index.is_multiple_of(10)
 }

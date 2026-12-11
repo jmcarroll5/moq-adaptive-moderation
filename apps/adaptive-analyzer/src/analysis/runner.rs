@@ -1,3 +1,4 @@
+/// Receives decoded frames, runs model inference, and generates filter metadata.
 use tokio::sync::mpsc;
 use tracing::info;
 use anyhow::Result;
@@ -5,13 +6,16 @@ use crate::analysis::yolo26;
 use crate::models::manager::ModelManager;
 use crate::media::frame::DecodedFrame;
 use std::time::Instant;
-use super::filter_metadata::{FilterMetadata, FilterAction, DetectionBox};
+use super::filter_metadata::{FilterMetadata, FilterAction, DetectionBox, PendingMetadata};
 use super::preprocessor::Preprocessor;
-/// Receives decoded frames, runs model inference, and generates filter metadata.
+use std::sync::Mutex;
+use crate::monitoring::performance::PerformanceMonitor;
+
 pub fn run(
     mut frame_rx: mpsc::Receiver<DecodedFrame>,
-    metadata_tx: mpsc::Sender<FilterMetadata>,
+    metadata_tx: mpsc::Sender<PendingMetadata>,
     mut manager: ModelManager,
+    monitor: &Mutex<PerformanceMonitor>,
 ) -> Result<()> {
 
     // Select and load the initial model
@@ -23,14 +27,18 @@ pub fn run(
 
     // Receive decoded frames until the channel closes
     while let Some(frame) = frame_rx.blocking_recv() {
+
         //test switching by changing models every 100 frames
-        if count > 0 && count % 100 == 0 {
-            if !manager.upgrade() {
-                manager.switch_model("yolo26n")?;
-            }
-        }
+        // if count > 0 && count % 100 == 0 {
+        //     if !manager.upgrade() {
+        //         manager.switch_model("yolo26n")?;
+        //     }
+        // }
         
         let total_start = Instant::now();
+
+        let received_at = frame.received_at;
+        let queue_wait = total_start.duration_since(frame.decoded_at);
 
         let model = manager.active_model();
         let config = model.config;
@@ -38,16 +46,16 @@ pub fn run(
         // Prepare the decoded frame for model inference
         let start = Instant::now();
         let prepared = preprocessor.prepare(frame, config.input_size)?;
-        let preprocess_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let preprocessing_time = start.elapsed();
 
-        // Preserve frame metadata before transferring ownership
-        let source = prepared.source.clone();
+        let source = prepared.source;
         let pts_us = prepared.pts_us;
+
 
         // Run model inference and postprocessing
         let detections = yolo26::detect(&mut model.session, prepared)?;
 
-        let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        let analysis_time = total_start.elapsed();
 
         count += 1;
 
@@ -81,13 +89,19 @@ pub fn run(
             };
 
             // Send metadata to the publisher
-            metadata_tx.blocking_send(metadata)?;
+            metadata_tx.blocking_send(PendingMetadata{metadata, received_at})?;
         }
 
-        info!(
-            "Analysis timing: preprocess={:.2}ms, total={:.2}ms",
-            preprocess_ms, total_ms
-        );
+
+        // simulate compute slowdown
+        // if count >= 200 && count < 300 {
+        //     std::thread::sleep(Duration::from_millis(75));
+        // }
+
+        // Record completion of frame processing
+        monitor.lock().unwrap().record_completed(pts_us, queue_wait, preprocessing_time, analysis_time,);
+
+
     }
 
     info!("Analyzer finished: {} frames processed", count);

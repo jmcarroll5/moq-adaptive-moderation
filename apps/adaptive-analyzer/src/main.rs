@@ -5,6 +5,7 @@ mod media;
 mod analysis;
 mod adaptation;
 mod models;
+mod monitoring;
 
 use anyhow::Result;
 use clap::Parser;
@@ -17,11 +18,14 @@ use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 use moq::catalog::retrieve_video_init_segment;
 
 use moq::publisher;
-use analysis::filter_metadata::FilterMetadata;
 use crate::media::decoder;
 
 use crate::models::config::MODELS;
 use crate::models::manager::ModelManager;
+
+use std::sync::{Arc, Mutex};
+use crate::monitoring::performance::{PerformanceMonitor, spawn_reporter};
+use analysis::filter_metadata::PendingMetadata;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -39,31 +43,37 @@ async fn main() -> Result<()> {
     ModelManager::new(MODELS, "yolo26n")
   }).await??;
 
+  //Initialize monitor
+  let monitor = Arc::new(Mutex::new(PerformanceMonitor::new()));
+  let reporting_task = spawn_reporter(monitor.clone());
+
   // read catalog
   let init_segment = retrieve_video_init_segment(&connection, &cli.namespace, &cli.track_name).await?;
   info!("Retrieved initialization segment: {} bytes", init_segment.len());
 
   // Create channel for sending filter metadata from the analyzer to the publisher
-  let (metadata_tx, metadata_rx) = mpsc::channel::<FilterMetadata>(32);
+  let (metadata_tx, metadata_rx) = mpsc::channel::<PendingMetadata>(32);
 
   // filter track
   let publishing_connection = connection.connection.clone();
   let publishing_namespace = cli.namespace.clone();
 
   // run the publisher concurrently
+  let publisher_monitor = monitor.clone();
   let publisher_task = tokio::spawn(async move {
-    publisher::run(publishing_connection, publishing_namespace, metadata_rx).await
+    publisher::run(publishing_connection, publishing_namespace, metadata_rx, publisher_monitor).await
   });
 
   // initialize and run the decoder
-  let (fragment_tx, frame_rx, decoder_task) = decoder::spawn_decoder(init_segment);
+  let (fragment_tx, frame_rx, decoder_task) = decoder::spawn_decoder(init_segment, monitor.clone());
 
   // start analyzer
-  let analysis_task = tokio::task::spawn_blocking(move || { analysis::runner::run(frame_rx, metadata_tx, manager)});
+  let analysis_monitor = monitor.clone();
+  let analysis_task = tokio::task::spawn_blocking(move || { analysis::runner::run(frame_rx, metadata_tx, manager, &analysis_monitor)});
 
   //subscribe to the video track
   let config = SubscribeConfig::for_video(cli.namespace, cli.track_name, cli.delivery_mode, cli.duration);
-  let subscription_result = moq::subscriber::run(connection, config, fragment_tx).await;
+  let subscription_result = moq::subscriber::run(connection, config, fragment_tx, monitor.clone()).await;
 
   // Wait for the decoder to finish processing remaining video fragments
   let decoder_result = decoder_task.await?;
@@ -73,6 +83,14 @@ async fn main() -> Result<()> {
 
   // Wait for the publisher to finish sending remaining filter metadata
   let publisher_result = publisher_task.await?;
+
+  // stop reporting to info
+  reporting_task.abort();
+  let _ = reporting_task.await;
+
+  // output the last measurement
+  let report = monitor.lock().unwrap().report();
+  info!("Final {}", report);
 
   // Check for errors
   subscription_result?;

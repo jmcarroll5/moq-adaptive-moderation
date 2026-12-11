@@ -10,10 +10,22 @@ use ffmpeg::media::Type;
 use ffmpeg::util::frame::video::Video;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use std::time::Instant;
 
+use crate::monitoring::performance::PerformanceMonitor;
 use super::frame::{DecodedFrame, EncodedFragment, VideoObjectId};
 
-type PendingObjects = Arc<Mutex<VecDeque<VideoObjectId>>>;
+const MAX_SUPPORTED_FPS: usize = 60;
+const MAX_BUFFER_DURATION_SECS: usize = 5;
+const FRAME_CHANNEL_CAPACITY: usize = MAX_SUPPORTED_FPS * MAX_BUFFER_DURATION_SECS;
+
+#[derive(Debug, Clone, Copy)]
+struct ObjectReception {
+    source: VideoObjectId,
+    received_at: Instant,
+}
+
+type PendingObjects = Arc<Mutex<VecDeque<ObjectReception>>>;
 
 struct FragmentReader {
     fragment_rx: mpsc::Receiver<EncodedFragment>,
@@ -68,11 +80,16 @@ impl Read for FragmentReader {
                 info!("Starting video decoding at group={}", fragment.source.group_id);
             }
 
-            // saves the objectID
-            let source = fragment.source;
+            // Save the object id and reception timestamp
+            let reception = ObjectReception {
+                source: fragment.source,
+                received_at: fragment.received_at,
+            };
+
             self.pending_objects.lock()
                 .map_err(|_| io::Error::other("Pending object queue poisoned"))?
-                .push_back(source);
+                .push_back(reception);
+
 
             self.current_payload = fragment.payload;
             self.offset = 0;
@@ -81,16 +98,16 @@ impl Read for FragmentReader {
 }
 
 /// Creates channels for encoded fragments and decoded frames, and starts ffmpeg decoder
-pub fn spawn_decoder(init_segment: Vec<u8>, ) -> (
+pub fn spawn_decoder(init_segment: Vec<u8>, monitor: Arc<Mutex<PerformanceMonitor>> ) -> (
     mpsc::Sender<EncodedFragment>,
     mpsc::Receiver<DecodedFrame>,
     tokio::task::JoinHandle<Result<()>>,
 ) {
     let (fragment_tx, fragment_rx) = mpsc::channel::<EncodedFragment>(64);
-    let (frame_tx, frame_rx) = mpsc::channel::<DecodedFrame>(4);
+    let (frame_tx, frame_rx) = mpsc::channel::<DecodedFrame>(FRAME_CHANNEL_CAPACITY);
 
     let decoder_task = tokio::task::spawn_blocking(move || {
-        run_decoder(init_segment, fragment_rx, frame_tx)
+        run_decoder(init_segment, fragment_rx, frame_tx, &monitor)
     });
 
     (fragment_tx, frame_rx, decoder_task)
@@ -103,13 +120,14 @@ pub fn run_decoder(
     init_segment: Vec<u8>,
     fragment_rx: mpsc::Receiver<EncodedFragment>, // receives cmaf fragments
     frame_tx: mpsc::Sender<DecodedFrame>, // sends rgb frames
+    monitor: &Mutex<PerformanceMonitor>,
 ) -> Result<()> {
     if init_segment.is_empty() {
         bail!("Cannot initialize FFmpeg without an MP4 initialization segment");
     }
     ffmpeg::init().context("Failed to initialize FFmpeg")?;
 
-    let pending_objects = Arc::new(Mutex::new(VecDeque::<VideoObjectId>::new()));
+    let pending_objects = Arc::new(Mutex::new(VecDeque::<ObjectReception>::new()));
     let reader = FragmentReader::new(init_segment, fragment_rx, pending_objects.clone());
     let io = StreamIo::from_read(reader).context("Failed to create FFmpeg input stream")?;
 
@@ -132,7 +150,7 @@ pub fn run_decoder(
     let mut frame_count = 0u64;
 
     // Maps ffmpeg timestamps to MoQ objectIDs
-    let mut frame_sources = HashMap::<i64, VideoObjectId>::new();
+    let mut frame_sources = HashMap::<i64, ObjectReception>::new();
 
     loop {
         let mut packet = ffmpeg::Packet::empty();
@@ -169,18 +187,18 @@ pub fn run_decoder(
         match decoder.send_packet(&packet) {
             Ok(()) => {}
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
-                drain_frames(&mut decoder, time_base, &frame_tx, &mut frame_count, &mut frame_sources)?;
+                drain_frames(&mut decoder, time_base, &frame_tx, &mut frame_count, &mut frame_sources, monitor)?;
                 decoder.send_packet(&packet).context("Failed to submit video packet")?;
             }
             Err(error) => return Err(error).context("Failed to submit video packet"),
         }
 
-        drain_frames(&mut decoder, time_base, &frame_tx, &mut frame_count, &mut frame_sources)?;
+        drain_frames(&mut decoder, time_base, &frame_tx, &mut frame_count, &mut frame_sources, monitor)?;
     }
 
     // flush decoder when input ends
     decoder.send_eof().context("Failed to flush video decoder")?;
-    drain_frames(&mut decoder, time_base, &frame_tx, &mut frame_count, &mut frame_sources)?;
+    drain_frames(&mut decoder, time_base, &frame_tx, &mut frame_count, &mut frame_sources, monitor)?;
 
     info!("Video decoder finished: {} frames decoded", frame_count);
     Ok(())
@@ -192,7 +210,8 @@ fn drain_frames(
     time_base: ffmpeg::Rational,
     sender: &mpsc::Sender<DecodedFrame>,    //where to send decoded frame
     frame_count: &mut u64,  // number of decoded frames
-    frame_sources: &mut HashMap<i64, VideoObjectId>, //maps ffmpeg timestamp with MoQ objectID
+    frame_sources: &mut HashMap<i64, ObjectReception>, //maps ffmpeg timestamp with MoQ objectID
+    monitor: &Mutex<PerformanceMonitor>,
 ) -> Result<()> {
     loop {
         let mut decoded = Video::empty();
@@ -204,8 +223,14 @@ fn drain_frames(
             Err(error) => return Err(error).context("Failed to receive decoded video frame"),
         }
 
+        let decoded_at = Instant::now();
+
+        // Retrieve the original MoQ objectID and reception timestamp
+        let reception = decoded.pts().and_then(|pts| frame_sources.remove(&pts));
+
         // map pts with original MoQ objectID
-        let source = decoded.pts().and_then(|pts| frame_sources.remove(&pts));
+        let source = reception.map(|reception| reception.source);
+        let received_at = reception.map(|reception| reception.received_at);
 
         // Convert the presentation timestamp to microseconds
         let pts_us = decoded.pts().and_then(|pts| {
@@ -223,24 +248,25 @@ fn drain_frames(
         let frame = DecodedFrame {
             source,
             pts_us,
+            received_at,
+            decoded_at,
             frame: decoded,
         };
 
 
         *frame_count += 1;
 
-        if *frame_count <= 5 || (*frame_count).is_multiple_of(10) {
-            info!(
-                "Decoded frame {}: {}x{}, pts_us={:?}, source={:?}",
-                *frame_count, frame.frame.width(), frame.frame.height(), frame.pts_us, frame.source
-            );
-        } else {
-            debug!("Decoded frame {}: pts_us={:?}, source={:?}", *frame_count, frame.pts_us, frame.source);
-        }
+        debug!(
+            "Decoded frame {}: {}x{}, pts_us={:?}, source={:?}",
+            *frame_count, frame.frame.width(), frame.frame.height(), frame.pts_us, frame.source
+        );
 
         if frame.source.is_none() {
             warn!("Could not match decoded frame {} to a MoQ object: pts_us={:?}", *frame_count, frame.pts_us);
         }
+
+        let decoding_time = frame.received_at.map(|received_at| frame.decoded_at.duration_since(received_at));
+        monitor.lock().unwrap().record_decoded(frame.pts_us, decoding_time);
 
         sender.blocking_send(frame).context("Decoded frame receiver closed")?;
     }

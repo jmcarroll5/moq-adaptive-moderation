@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use moqtail::model::common::tuple::{Tuple, TupleField};
@@ -13,8 +12,11 @@ use moqtail::transport::connection::TransportConnection;
 use moqtail::transport::control_stream_handler::ControlStreamHandler;
 use moqtail::transport::data_stream_handler::{HeaderInfo, SendDataStream};
 use tokio::sync::{mpsc, Mutex};
-use tracing::info;
-use crate::analysis::filter_metadata::FilterMetadata;
+use tracing::{info, debug};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
+use crate::monitoring::performance::PerformanceMonitor;
+use crate::analysis::filter_metadata::PendingMetadata;
 
 const TRACK_NAME: &str = "filter";
 const TRACK_ALIAS: u64 = 1;
@@ -32,7 +34,8 @@ struct ActiveGroup {
 pub async fn run(
     connection: Arc<TransportConnection>,
     namespace: String,
-    mut metadata_rx: mpsc::Receiver<FilterMetadata>,
+    mut metadata_rx: mpsc::Receiver<PendingMetadata>,
+    monitor: Arc<StdMutex<PerformanceMonitor>>,
 ) -> Result<()> {
 
     let namespace_tuple = Tuple::from_utf8_path(&namespace);
@@ -69,7 +72,12 @@ pub async fn run(
     let mut active_group: Option<ActiveGroup> = None;
 
     // Wait for filter metadata from the analyzer
-    while let Some(metadata) = metadata_rx.recv().await {
+    while let Some(pending) = metadata_rx.recv().await {
+        let publish_start = Instant::now();
+
+        let metadata = pending.metadata;
+        let received_at = pending.received_at;
+
         let group_id = metadata.group_id;
         let object_id = metadata.object_id;
 
@@ -101,12 +109,19 @@ pub async fn run(
         let payload = serde_json::to_vec(&metadata)?;
         send_metadata_object(&mut group.stream, group_id, object_id, group.previous_object_id, payload).await?;
 
+
+        let published_at = Instant::now();
+        let publishing_time = published_at.duration_since(publish_start);
+        let total_latency = received_at.map(|received_at| published_at.duration_since(received_at));
+
+        monitor.lock().unwrap().record_published(publishing_time, total_latency);
+
         group.previous_object_id = Some(object_id);
 
-        info!(
-        "Published filter metadata: group={}, object={}, action={:?}, detections={}",
-        group_id, object_id, metadata.action, metadata.detections.len()
-    );
+        debug!(
+            "Published filter metadata: group={}, object={}, action={:?}, detections={}",
+            group_id, object_id, metadata.action, metadata.detections.len()
+        );
     }
 
     // Finish the last group

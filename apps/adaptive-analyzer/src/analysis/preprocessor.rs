@@ -3,7 +3,7 @@ use ffmpeg_next as ffmpeg;
 use ffmpeg::software::scaling::{context::Context as ScalingContext, flag::Flags};
 use ffmpeg::util::frame::video::Video;
 use std::time::Instant;
-use tracing::info;
+use tracing::debug;
 
 use crate::media::frame::{DecodedFrame, PreparedFrame, Letterbox};
 
@@ -117,8 +117,8 @@ impl Preprocessor {
         }
         let normalization_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-        info!("Preprocessing timing: scaling={:.2}ms, allocation={:.2}ms, normalization={:.2}ms",
-            scaling_ms, initialization_ms, normalization_ms
+        debug!("Preprocessing timing: scaling={:.2}ms, normalization={:.2}ms",
+            scaling_ms, normalization_ms
             );
 
         Ok(PreparedFrame {

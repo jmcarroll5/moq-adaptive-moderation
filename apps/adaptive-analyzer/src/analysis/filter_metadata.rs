@@ -1,3 +1,4 @@
+use std::time::Instant;
 use serde::{Serialize, Deserialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,4 +29,9 @@ pub struct DetectionBox {
     pub width: f32,
     pub height: f32,
     pub confidence: f32,
+}
+
+pub struct PendingMetadata {
+    pub metadata: FilterMetadata,
+    pub received_at: Option<Instant>,
 }
