@@ -73,16 +73,16 @@ pub async fn run(
     let mut active_group: Option<ActiveGroup> = None;
 
     //counter used for simulating slowdown
-    let mut published_count = 0u64;
+    // let mut published_count = 0u64;
 
     // Wait for filter metadata from the analyzer
     while let Some(pending) = metadata_rx.recv().await {
         let publish_start = Instant::now();
 
         //simulate publisher slowdown
-        if published_count >= 200 && published_count < 400 {
-            tokio::time::sleep(Duration::from_millis(75)).await;
-        }
+        // if published_count >= 200 && published_count < 400 {
+        //     tokio::time::sleep(Duration::from_millis(75)).await;
+        // }
 
         let metadata = pending.metadata;
         let received_at = pending.received_at;
@@ -127,7 +127,7 @@ pub async fn run(
         monitor.lock().unwrap().record_published(source, publishing_time, total_latency);
 
         //increment counter for simulating slowdown
-        published_count += 1;
+        // published_count += 1;
 
         group.previous_object_id = Some(object_id);
 

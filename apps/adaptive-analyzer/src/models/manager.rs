@@ -98,4 +98,18 @@ impl ModelManager {
 
         true
     }
+
+    pub fn downgrade_to_smallest(&mut self) -> bool {
+        if self.active_index == 0 {
+            return false;
+        }
+
+        self.switch_to_index(0);
+
+        true
+    }
+
+    pub fn is_smallest(&self) -> bool {
+        self.active_index == 0
+    }
 }

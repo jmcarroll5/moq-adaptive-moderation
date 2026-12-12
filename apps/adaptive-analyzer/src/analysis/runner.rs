@@ -10,11 +10,13 @@ use super::filter_metadata::{FilterMetadata, FilterAction, DetectionBox, Pending
 use super::preprocessor::Preprocessor;
 use std::sync::Mutex;
 use crate::monitoring::performance::PerformanceMonitor;
+use crate::adaptation::controller::AdaptiveController;
 
 pub fn run(
     mut frame_rx: mpsc::Receiver<DecodedFrame>,
     metadata_tx: mpsc::Sender<PendingMetadata>,
     mut manager: ModelManager,
+    mut controller: AdaptiveController,
     monitor: &Mutex<PerformanceMonitor>,
 ) -> Result<()> {
 
@@ -25,20 +27,25 @@ pub fn run(
 
     let mut count = 0u64;
 
+    //test adaptive switching by simulating slowdown
+    let mut experiment_start: Option<Instant> = None;
+
     // Receive decoded frames until the channel closes
     while let Some(frame) = frame_rx.blocking_recv() {
 
-        //test switching by changing models every 100 frames
-        // if count > 0 && count % 100 == 0 {
-        //     if !manager.upgrade() {
-        //         manager.switch_model("yolo26n")?;
-        //     }
-        // }
-
         let total_start = Instant::now();
+
+
+        //test simulation
+        let experiment_elapsed = experiment_start.get_or_insert_with(Instant::now).elapsed();
+
 
         let received_at = frame.received_at;
         let queue_wait = total_start.duration_since(frame.decoded_at);
+
+        // evaluate current performance and adapt model
+        let snapshot = monitor.lock().unwrap().snapshot();
+        controller.evaluate(&snapshot, &mut manager);
 
         let model = manager.active_model();
         let config = model.config;
@@ -51,16 +58,20 @@ pub fn run(
         let source = prepared.source;
         let pts_us = prepared.pts_us;
 
+        //test
+        let inference_start = Instant::now();
 
         // Run model inference and postprocessing
         let detections = yolo26::detect(&mut model.session, prepared)?;
 
-        // can simulate additional inference time here
-        // if count >= 200 && count < 400 {
-        //     std::thread::sleep(Duration::from_millis(75));
-        // }
 
-        
+        // Simulate 4x inference slowdown between 30 and 50 seconds
+        let inference_time = inference_start.elapsed();
+        if experiment_elapsed >= Duration::from_secs(30) && experiment_elapsed < Duration::from_secs(50) {
+            std::thread::sleep(inference_time * 3);
+        }
+
+
         let analysis_time = total_start.elapsed();
 
         count += 1;

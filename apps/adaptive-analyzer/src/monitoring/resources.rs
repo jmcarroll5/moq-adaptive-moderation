@@ -1,1 +1,0 @@
-//gpu, vram, cpu, ram utilization

@@ -22,6 +22,8 @@ use crate::media::decoder;
 
 use crate::models::config::MODELS;
 use crate::models::manager::ModelManager;
+use crate::adaptation::policy::ControllerConfig;
+use crate::adaptation::controller::AdaptiveController;
 
 use std::sync::{Arc, Mutex};
 use crate::monitoring::performance::{PerformanceMonitor, spawn_reporter};
@@ -40,10 +42,11 @@ async fn main() -> Result<()> {
 
   // initialize model manager
   let manager = tokio::task::spawn_blocking(|| {
-    // let configs = [MODELS[0], MODELS[1], MODELS[2]];
-    // ModelManager::new(&configs, "yolo26m")
     ModelManager::new(MODELS, "yolo26n")
   }).await??;
+
+  // Initialize adaptive controller
+  let controller = AdaptiveController::new(ControllerConfig::default());
 
   //Initialize monitor
   let monitor = Arc::new(Mutex::new(PerformanceMonitor::new()));
@@ -71,7 +74,7 @@ async fn main() -> Result<()> {
 
   // start analyzer
   let analysis_monitor = monitor.clone();
-  let analysis_task = tokio::task::spawn_blocking(move || { analysis::runner::run(frame_rx, metadata_tx, manager, &analysis_monitor)});
+  let analysis_task = tokio::task::spawn_blocking(move || { analysis::runner::run(frame_rx, metadata_tx, manager, controller, &analysis_monitor)});
 
   //subscribe to the video track
   let config = SubscribeConfig::for_video(cli.namespace, cli.track_name, cli.delivery_mode, cli.duration);

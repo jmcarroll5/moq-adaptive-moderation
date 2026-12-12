@@ -36,6 +36,12 @@ pub struct PerformanceSnapshot {
     pub oldest_frame_age: Duration,
     // latency from receiving till publishing
     pub total_latency: Option<Duration>,
+    // Receive to decode latency of the last decoded frame
+    pub decoding_time: Option<Duration>,
+    // Preprocessing, analysis, and postprocessing time of the last processed frame
+    pub analysis_time: Option<Duration>,
+    // time of the last published object
+    pub publishing_time: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -182,6 +188,9 @@ impl PerformanceMonitor {
             analysis_backlog_duration,
             oldest_frame_age,
             total_latency: self.total_latency,
+            decoding_time: self.decoding_time,
+            analysis_time: self.analysis_time,
+            publishing_time: self.publishing_time,
         }
     }
 
