@@ -386,9 +386,13 @@ async fn receive_streams(
                         payload,
                         received_at,
                       };
-                      monitor.lock().unwrap().record_received();
+                      let source = fragment.source;
+                      monitor.lock().unwrap().record_received(source, received_at);
 
-                      fragment_tx.send(fragment).await?;
+                      fragment_tx.send(fragment).await.inspect_err(|_| {
+                            monitor.lock().unwrap().record_discarded(source);
+                      })?;
+
                     }
                   }
                 }

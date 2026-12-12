@@ -14,8 +14,9 @@ use moqtail::transport::data_stream_handler::{HeaderInfo, SendDataStream};
 use tokio::sync::{mpsc, Mutex};
 use tracing::{info, debug};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use crate::monitoring::performance::PerformanceMonitor;
+use crate::media::frame::VideoObjectId;
 use crate::analysis::filter_metadata::PendingMetadata;
 
 const TRACK_NAME: &str = "filter";
@@ -71,9 +72,17 @@ pub async fn run(
 
     let mut active_group: Option<ActiveGroup> = None;
 
+    //counter used for simulating slowdown
+    let mut published_count = 0u64;
+
     // Wait for filter metadata from the analyzer
     while let Some(pending) = metadata_rx.recv().await {
         let publish_start = Instant::now();
+
+        //simulate publisher slowdown
+        if published_count >= 200 && published_count < 400 {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
 
         let metadata = pending.metadata;
         let received_at = pending.received_at;
@@ -114,7 +123,11 @@ pub async fn run(
         let publishing_time = published_at.duration_since(publish_start);
         let total_latency = received_at.map(|received_at| published_at.duration_since(received_at));
 
-        monitor.lock().unwrap().record_published(publishing_time, total_latency);
+        let source = VideoObjectId { group_id, object_id };
+        monitor.lock().unwrap().record_published(source, publishing_time, total_latency);
+
+        //increment counter for simulating slowdown
+        published_count += 1;
 
         group.previous_object_id = Some(object_id);
 

@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::analysis::yolo26;
 use crate::models::manager::ModelManager;
 use crate::media::frame::DecodedFrame;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use super::filter_metadata::{FilterMetadata, FilterAction, DetectionBox, PendingMetadata};
 use super::preprocessor::Preprocessor;
 use std::sync::Mutex;
@@ -34,7 +34,7 @@ pub fn run(
         //         manager.switch_model("yolo26n")?;
         //     }
         // }
-        
+
         let total_start = Instant::now();
 
         let received_at = frame.received_at;
@@ -55,12 +55,18 @@ pub fn run(
         // Run model inference and postprocessing
         let detections = yolo26::detect(&mut model.session, prepared)?;
 
+        // can simulate additional inference time here
+        // if count >= 200 && count < 400 {
+        //     std::thread::sleep(Duration::from_millis(75));
+        // }
+
+        
         let analysis_time = total_start.elapsed();
 
         count += 1;
 
         // Generate metadata if the original MoQ object is known
-        if let Some(source) = source {
+        let pending = if let Some(source) = source {
             // Determine the filtering action
             let action = if detections.is_empty() {
                 FilterAction::Normal
@@ -88,20 +94,17 @@ pub fn run(
                 detections: boxes,
             };
 
-            // Send metadata to the publisher
-            metadata_tx.blocking_send(PendingMetadata{metadata, received_at})?;
+            Some(PendingMetadata { metadata, received_at })
+        } else {
+            None
+        };
+
+        monitor.lock().unwrap().record_completed(source, queue_wait, preprocessing_time, analysis_time);
+
+        // Send metadata to the publisher
+        if let Some(pending) = pending {
+            metadata_tx.blocking_send(pending)?;
         }
-
-
-        // simulate compute slowdown
-        // if count >= 200 && count < 300 {
-        //     std::thread::sleep(Duration::from_millis(75));
-        // }
-
-        // Record completion of frame processing
-        monitor.lock().unwrap().record_completed(pts_us, queue_wait, preprocessing_time, analysis_time,);
-
-
     }
 
     info!("Analyzer finished: {} frames processed", count);

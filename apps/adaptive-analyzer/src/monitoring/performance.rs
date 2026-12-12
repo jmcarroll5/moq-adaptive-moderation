@@ -1,30 +1,53 @@
 // inference timing, fps, queue size, backlog, deadlines
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tracing::info;
 
-struct PendingFrameTiming {
-    pts_us: Option<i64>,
-    decoded_at: Instant,
+use crate::media::frame::VideoObjectId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessingStage {
+    Received,
+    Decoded,
+    Analyzed,
 }
 
+struct PendingObject {
+    received_at: Instant,
+    pts_us: Option<i64>,
+    stage: ProcessingStage,
+}
+
+
 pub struct PerformanceSnapshot {
-    pub outstanding_frames: usize,
-    pub backlog_duration: Option<Duration>,
+    // number of received objects that have not been published
+    pub outstanding_objects: usize,
+    // number of objects waiting for or currently decoding
+    pub pending_decode: usize,
+    // number of objects waiting for or currently being analyzed
+    pub pending_analysis: usize,
+    // number of objects waiting for or currently publishing metadata
+    pub pending_publish: usize,
+    // amount of time analysis is behind, calculated using pts
+    pub analysis_backlog_duration: Option<Duration>,
+    // time since receiving the oldest video object
     pub oldest_frame_age: Duration,
+    // latency from receiving till publishing
+    pub total_latency: Option<Duration>,
 }
 
 #[derive(Default)]
 pub struct PerformanceMonitor {
-    pending_frames: VecDeque<PendingFrameTiming>,
+    pending_objects: HashMap<VideoObjectId, PendingObject>,
     last_completed_pts_us: Option<i64>,
 
     total_received: u64,
     total_decoded: u64,
     total_processed: u64,
     total_published: u64,
+    total_discarded: u64,
 
     decoding_time: Option<Duration>,
     queue_wait_time: Option<Duration>,
@@ -53,49 +76,97 @@ impl PerformanceMonitor {
         Self::default()
     }
 
-    pub fn record_received(&mut self) {
+    pub fn record_received(&mut self, source: VideoObjectId, received_at: Instant) {
         self.total_received += 1;
+
+        self.pending_objects.entry(source).or_insert(PendingObject {
+            received_at,
+            pts_us: None,
+            stage: ProcessingStage::Received,
+        });
     }
 
-    pub fn record_decoded(&mut self, pts_us: Option<i64>, decoding_time: Option<Duration>) {
-        self.pending_frames.push_back(PendingFrameTiming {
-            pts_us,
-            decoded_at: Instant::now(),
-        });
-
+    pub fn record_decoded(&mut self, source: Option<VideoObjectId>, pts_us: Option<i64>, decoding_time: Option<Duration>) {
         self.total_decoded += 1;
         self.decoding_time = decoding_time;
+
+        if let Some(object) = source.and_then(|source| self.pending_objects.get_mut(&source)) {
+            object.pts_us = pts_us;
+            object.stage = ProcessingStage::Decoded;
+        }
     }
 
-    pub fn record_completed(&mut self, pts_us: Option<i64>, queue_wait: Duration, preprocessing: Duration, analysis: Duration) {
-        self.pending_frames.pop_front();
-        self.last_completed_pts_us = pts_us;
+    pub fn record_completed(&mut self, source: Option<VideoObjectId>, queue_wait: Duration, preprocessing: Duration, analysis: Duration) {
         self.total_processed += 1;
 
         self.queue_wait_time = Some(queue_wait);
         self.preprocessing_time = Some(preprocessing);
         self.analysis_time = Some(analysis);
+
+        if let Some(object) = source.and_then(|source| self.pending_objects.get_mut(&source)) {
+            object.stage = ProcessingStage::Analyzed;
+            self.last_completed_pts_us = object.pts_us;
+        }
     }
 
-    pub fn record_published(&mut self, publishing: Duration, total_latency: Option<Duration>) {
+    pub fn record_published(&mut self, source: VideoObjectId, publishing: Duration, total_latency: Option<Duration>) {
+        self.pending_objects.remove(&source);
         self.total_published += 1;
 
         self.publishing_time = Some(publishing);
         self.total_latency = total_latency;
     }
 
+    pub fn record_discarded(&mut self, source: VideoObjectId) {
+        if self.pending_objects.remove(&source).is_some() {
+            self.total_discarded += 1;
+        }
+    }
+
     pub fn snapshot(&self) -> PerformanceSnapshot {
-        let oldest_frame_age = self.pending_frames.front()
-            .map(|frame| frame.decoded_at.elapsed())
+        let mut pending_decode = 0;
+        let mut pending_analysis = 0;
+        let mut pending_publish = 0;
+
+        let mut oldest_received_at: Option<Instant> = None;
+        let mut newest_pts: Option<i64> = None;
+        let mut oldest_pts: Option<i64> = None;
+
+        // Calculate all pending measurements in one traversal
+        for object in self.pending_objects.values() {
+            oldest_received_at = Some(oldest_received_at.map_or(
+                object.received_at,
+                |oldest| oldest.min(object.received_at),
+            ));
+
+            match object.stage {
+                ProcessingStage::Received => {
+                    pending_decode += 1;
+                }
+
+                ProcessingStage::Decoded => {
+                    pending_analysis += 1;
+
+                    if let Some(pts) = object.pts_us {
+                        newest_pts = Some(newest_pts.map_or(pts, |newest| newest.max(pts)));
+                        oldest_pts = Some(oldest_pts.map_or(pts, |oldest| oldest.min(pts)));
+                    }
+                }
+
+                ProcessingStage::Analyzed => {
+                    pending_publish += 1;
+                }
+            }
+        }
+
+        let oldest_frame_age = oldest_received_at
+            .map(|received_at| received_at.elapsed())
             .unwrap_or_default();
 
-        let backlog_duration = if self.pending_frames.is_empty() {
+        let analysis_backlog_duration = if pending_analysis == 0 {
             Some(Duration::ZERO)
         } else {
-            let newest_pts = self.pending_frames.back().and_then(|frame| frame.pts_us);
-            let reference_pts = self.last_completed_pts_us.or_else(|| {
-                self.pending_frames.front().and_then(|frame| frame.pts_us)
-            });
+            let reference_pts = self.last_completed_pts_us.or(oldest_pts);
 
             newest_pts.zip(reference_pts)
                 .and_then(|(newest, reference)| newest.checked_sub(reference))
@@ -104,9 +175,13 @@ impl PerformanceMonitor {
         };
 
         PerformanceSnapshot {
-            outstanding_frames: self.pending_frames.len(),
-            backlog_duration,
+            outstanding_objects: self.pending_objects.len(),
+            pending_decode,
+            pending_analysis,
+            pending_publish,
+            analysis_backlog_duration,
             oldest_frame_age,
+            total_latency: self.total_latency,
         }
     }
 
@@ -114,20 +189,24 @@ impl PerformanceMonitor {
         let snapshot = self.snapshot();
 
         format!(
-            "Frames: received={}, decoded={}, processed={}, published={} | Buffer: outstanding={}, backlog={}ms, oldest={}ms | Timings (ms): decode={}, wait={}, preprocess={}, analysis={}, publish={}, total={}",
+            "Frames: received={}, decoded={}, processed={}, published={}, discarded={} | Pending: total={}, decode={}, analysis={}, publish={} | Buffer (ms): backlog={}, oldest={} | Timings (ms): decode={}, wait={}, preprocess={}, analysis={}, publish={}, total={}",
             self.total_received,
             self.total_decoded,
             self.total_processed,
             self.total_published,
-            snapshot.outstanding_frames,
-            format_ms(snapshot.backlog_duration),
+            self.total_discarded,
+            snapshot.outstanding_objects,
+            snapshot.pending_decode,
+            snapshot.pending_analysis,
+            snapshot.pending_publish,
+            format_ms(snapshot.analysis_backlog_duration),
             format_ms(Some(snapshot.oldest_frame_age)),
             format_ms(self.decoding_time),
             format_ms(self.queue_wait_time),
             format_ms(self.preprocessing_time),
             format_ms(self.analysis_time),
             format_ms(self.publishing_time),
-            format_ms(self.total_latency)
+            format_ms(snapshot.total_latency)
         )
     }
 

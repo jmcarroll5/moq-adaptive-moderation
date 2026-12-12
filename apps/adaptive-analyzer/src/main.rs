@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex};
 use crate::monitoring::performance::{PerformanceMonitor, spawn_reporter};
 use analysis::filter_metadata::PendingMetadata;
 
+const METADATA_CHANNEL_CAPACITY: usize = 32;
+
 #[tokio::main]
 async fn main() -> Result<()> {
   init_logging();
@@ -52,7 +54,7 @@ async fn main() -> Result<()> {
   info!("Retrieved initialization segment: {} bytes", init_segment.len());
 
   // Create channel for sending filter metadata from the analyzer to the publisher
-  let (metadata_tx, metadata_rx) = mpsc::channel::<PendingMetadata>(32);
+  let (metadata_tx, metadata_rx) = mpsc::channel::<PendingMetadata>(METADATA_CHANNEL_CAPACITY);
 
   // filter track
   let publishing_connection = connection.connection.clone();

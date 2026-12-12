@@ -10,7 +10,7 @@ use ffmpeg::media::Type;
 use ffmpeg::util::frame::video::Video;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::monitoring::performance::PerformanceMonitor;
 use super::frame::{DecodedFrame, EncodedFragment, VideoObjectId};
@@ -33,15 +33,22 @@ struct FragmentReader {
     offset: usize,
     started: bool,
     pending_objects: PendingObjects,
+    monitor: Arc<Mutex<PerformanceMonitor>>,
 }
 impl FragmentReader {
-    fn new(init_segment: Vec<u8>, fragments: mpsc::Receiver<EncodedFragment>, pending_objects: PendingObjects) -> Self {
+    fn new(init_segment: Vec<u8>,
+           fragments: mpsc::Receiver<EncodedFragment>,
+           pending_objects: PendingObjects,
+           monitor: Arc<Mutex<PerformanceMonitor>>
+    ) -> Self {
+
         Self {
             fragment_rx: fragments,
             current_payload: Bytes::from(init_segment),
             offset: 0,
             started: false,
             pending_objects,
+            monitor,
         }
     }
 }
@@ -67,12 +74,14 @@ impl Read for FragmentReader {
             };
             // try again if payload is empty
             if fragment.payload.is_empty() {
+                self.monitor.lock().unwrap().record_discarded(fragment.source);
                 continue;
             }
 
             // start at keyframes, if not 0 continue until a keyframe
             if !self.started {
                 if fragment.source.object_id != 0 {
+                    self.monitor.lock().unwrap().record_discarded(fragment.source);
                     continue;
                 }
                 // mark started for next non key frames (not 0 id)
@@ -120,7 +129,7 @@ pub fn run_decoder(
     init_segment: Vec<u8>,
     fragment_rx: mpsc::Receiver<EncodedFragment>, // receives cmaf fragments
     frame_tx: mpsc::Sender<DecodedFrame>, // sends rgb frames
-    monitor: &Mutex<PerformanceMonitor>,
+    monitor: &Arc<Mutex<PerformanceMonitor>>,
 ) -> Result<()> {
     if init_segment.is_empty() {
         bail!("Cannot initialize FFmpeg without an MP4 initialization segment");
@@ -128,7 +137,7 @@ pub fn run_decoder(
     ffmpeg::init().context("Failed to initialize FFmpeg")?;
 
     let pending_objects = Arc::new(Mutex::new(VecDeque::<ObjectReception>::new()));
-    let reader = FragmentReader::new(init_segment, fragment_rx, pending_objects.clone());
+    let reader = FragmentReader::new(init_segment, fragment_rx, pending_objects.clone(), monitor.clone());
     let io = StreamIo::from_read(reader).context("Failed to create FFmpeg input stream")?;
 
     // FFmpeg reads initialization segment then CMAF fragments
@@ -173,10 +182,15 @@ pub fn run_decoder(
 
         if let Some(source) = source {
             if let Some(pts) = packet.pts() {
-                if frame_sources.insert(pts, source).is_some() {
+                if let Some(previous) = frame_sources.insert(pts, source) {
+                    if previous.source != source.source {
+                        monitor.lock().unwrap().record_discarded(previous.source);
+                    }
+
                     warn!("Duplicate packet PTS={pts}; replacing previous source identity");
                 }
             } else {
+                monitor.lock().unwrap().record_discarded(source.source);
                 warn!("Video packet has no PTS: source={source:?}");
             }
         } else {
@@ -200,6 +214,19 @@ pub fn run_decoder(
     decoder.send_eof().context("Failed to flush video decoder")?;
     drain_frames(&mut decoder, time_base, &frame_tx, &mut frame_count, &mut frame_sources, monitor)?;
 
+    // Remove objects that never produced decoded frames
+    let mut performance = monitor.lock().unwrap();
+
+    for reception in frame_sources.values() {
+        performance.record_discarded(reception.source);
+    }
+
+    for reception in pending_objects.lock().unwrap().iter() {
+        performance.record_discarded(reception.source);
+    }
+
+    drop(performance);
+
     info!("Video decoder finished: {} frames decoded", frame_count);
     Ok(())
 }
@@ -222,6 +249,12 @@ fn drain_frames(
             Err(ffmpeg::Error::Eof) => break,
             Err(error) => return Err(error).context("Failed to receive decoded video frame"),
         }
+
+        // simulate decoder slowdown
+        // if *frame_count >= 200 && *frame_count < 400 {
+        //     std::thread::sleep(Duration::from_millis(75));
+        // }
+
 
         let decoded_at = Instant::now();
 
@@ -266,7 +299,7 @@ fn drain_frames(
         }
 
         let decoding_time = frame.received_at.map(|received_at| frame.decoded_at.duration_since(received_at));
-        monitor.lock().unwrap().record_decoded(frame.pts_us, decoding_time);
+        monitor.lock().unwrap().record_decoded(frame.source, frame.pts_us, decoding_time);
 
         sender.blocking_send(frame).context("Decoded frame receiver closed")?;
     }
