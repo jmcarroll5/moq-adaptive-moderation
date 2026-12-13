@@ -5,6 +5,7 @@ use ort::environment::Environment;
 use tracing::info;
 use super::config::ModelConfig;
 use super::loader;
+use std::time::Instant;
 
 pub struct LoadedModel {
     pub config: ModelConfig,
@@ -72,11 +73,16 @@ impl ModelManager {
             return;
         }
 
+        let start = Instant::now();
+
         let previous = self.models[self.active_index].config.name;
         self.active_index = index;
         let current = self.models[self.active_index].config.name;
 
-        info!("Switched model: {} -> {}", previous, current);
+        let switching_time = start.elapsed();
+        info!("Switched model: {} -> {} | Switching time: {:?}", previous, current, switching_time);
+
+        // info!("Switched model: {} -> {}", previous, current);
     }
 
     pub fn upgrade(&mut self) -> bool {

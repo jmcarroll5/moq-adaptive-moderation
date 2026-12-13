@@ -30,6 +30,8 @@ pub fn run(
     //test adaptive switching by simulating slowdown
     let mut experiment_start: Option<Instant> = None;
 
+    let mut previous_model = manager.active_config().name;
+
     // Receive decoded frames until the channel closes
     while let Some(frame) = frame_rx.blocking_recv() {
 
@@ -65,14 +67,20 @@ pub fn run(
         let detections = yolo26::detect(&mut model.session, prepared)?;
 
 
-        // Simulate 4x inference slowdown between 30 and 50 seconds
+        // Simulate 4x inference slowdown
         let inference_time = inference_start.elapsed();
-        if experiment_elapsed >= Duration::from_secs(30) && experiment_elapsed < Duration::from_secs(50) {
+        if experiment_elapsed >= Duration::from_secs(20) && experiment_elapsed < Duration::from_secs(60) {
             std::thread::sleep(inference_time * 3);
         }
 
 
         let analysis_time = total_start.elapsed();
+
+        if config.name != previous_model {
+            info!("First frame after switch: {} -> {} | Analysis time: {:?}", previous_model, config.name, analysis_time);
+
+            previous_model = config.name;
+        }
 
         count += 1;
 

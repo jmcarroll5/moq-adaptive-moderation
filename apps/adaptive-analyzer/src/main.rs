@@ -22,7 +22,7 @@ use crate::media::decoder;
 
 use crate::models::config::MODELS;
 use crate::models::manager::ModelManager;
-use crate::adaptation::policy::ControllerConfig;
+use crate::adaptation::policy::{AdaptationStrategy, ControllerConfig};
 use crate::adaptation::controller::AdaptiveController;
 
 use std::sync::{Arc, Mutex};
@@ -46,7 +46,12 @@ async fn main() -> Result<()> {
   }).await??;
 
   // Initialize adaptive controller
-  let controller = AdaptiveController::new(ControllerConfig::default());
+  let controller_config = ControllerConfig {
+    strategy: AdaptationStrategy::ThroughputAware,
+    ..ControllerConfig::default()
+  };
+  info!("Adaptation strategy: {:?}", controller_config.strategy);
+  let controller = AdaptiveController::new(controller_config);
 
   //Initialize monitor
   let monitor = Arc::new(Mutex::new(PerformanceMonitor::new()));

@@ -20,8 +20,10 @@ struct PendingObject {
     stage: ProcessingStage,
 }
 
-
+#[derive(Clone, Copy)]
 pub struct PerformanceSnapshot {
+    // time snapshot was taken
+    pub captured_at: Instant,
     // number of received objects that have not been published
     pub outstanding_objects: usize,
     // number of objects waiting for or currently decoding
@@ -42,6 +44,36 @@ pub struct PerformanceSnapshot {
     pub analysis_time: Option<Duration>,
     // time of the last published object
     pub publishing_time: Option<Duration>,
+
+    // used for throughput calculation
+    total_received: u64,
+    total_published: u64,
+    total_discarded: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThroughputInterval {
+    pub elapsed: Duration,
+    pub received: u64,
+    pub published: u64,
+    pub discarded: u64,
+}
+
+impl PerformanceSnapshot {
+    pub fn throughput_since(&self, previous: &Self) -> Option<ThroughputInterval> {
+        let elapsed = self.captured_at.checked_duration_since(previous.captured_at)?;
+
+        if elapsed.is_zero() {
+            return None;
+        }
+
+        Some(ThroughputInterval {
+            elapsed,
+            received: self.total_received.checked_sub(previous.total_received)?,
+            published: self.total_published.checked_sub(previous.total_published)?,
+            discarded: self.total_discarded.checked_sub(previous.total_discarded)?,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -55,6 +87,7 @@ pub struct PerformanceMonitor {
     total_published: u64,
     total_discarded: u64,
 
+    // latency of last object
     decoding_time: Option<Duration>,
     queue_wait_time: Option<Duration>,
     preprocessing_time: Option<Duration>,
@@ -165,6 +198,8 @@ impl PerformanceMonitor {
             }
         }
 
+        let captured_at = Instant::now();
+
         let oldest_frame_age = oldest_received_at
             .map(|received_at| received_at.elapsed())
             .unwrap_or_default();
@@ -181,6 +216,7 @@ impl PerformanceMonitor {
         };
 
         PerformanceSnapshot {
+            captured_at,
             outstanding_objects: self.pending_objects.len(),
             pending_decode,
             pending_analysis,
@@ -191,6 +227,9 @@ impl PerformanceMonitor {
             decoding_time: self.decoding_time,
             analysis_time: self.analysis_time,
             publishing_time: self.publishing_time,
+            total_received: self.total_received,
+            total_published: self.total_published,
+            total_discarded: self.total_discarded,
         }
     }
 
