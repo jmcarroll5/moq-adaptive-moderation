@@ -32,9 +32,10 @@ use moqtail::transport::data_stream_handler::RecvDataStream;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use std::time::Instant;
 use crate::monitoring::performance::PerformanceMonitor;
+use crate::experiment::marker::{LoopMarker, SharedLoopMarker};
 
 const VIDEO_REQUEST_ID: u64 = 4;
 
@@ -175,6 +176,7 @@ pub async fn run(
     config: SubscribeConfig,
     fragment_tx: mpsc::Sender<EncodedFragment>,
     monitor: Arc<Mutex<PerformanceMonitor>>,
+    experiment_marker: Option<SharedLoopMarker>,
 ) -> Result<()> {
   // Keep `moq` alive for the whole function: its control stream carries only
   // SETUP now, but must stay open for the session's lifetime. Subscriptions use
@@ -225,7 +227,7 @@ pub async fn run(
   }
 
   let extra_alias = if let Some((ref extra_name, extra_priority)) = config.extra_track {
-    let (alias, extra_stream) = subscribe_track(
+    match subscribe_track(
       &connection,
       &config.namespace,
       extra_name,
@@ -233,10 +235,16 @@ pub async fn run(
       extra_priority,
       config.group_order,
       config.forward,
-    )
-    .await?;
-    request_streams.push(extra_stream);
-    Some((extra_name.clone(), alias))
+    ).await {
+      Ok((alias, extra_stream)) => {
+        request_streams.push(extra_stream);
+        Some((extra_name.clone(), alias))
+      }
+      Err(error) => {
+        warn!("Could not subscribe to optional track {}: {}", extra_name, error);
+        None
+      }
+    }
   } else {
     None
   };
@@ -244,7 +252,7 @@ pub async fn run(
   let result = match config.delivery_mode {
     DeliveryMode::Datagram => receive_datagrams(&connection, track_alias, config.duration).await,
     DeliveryMode::Subgroup => {
-      receive_streams(&connection, track_alias, extra_alias, config.duration, fragment_tx, monitor).await
+      receive_streams(&connection, track_alias, extra_alias, config.duration, fragment_tx, monitor, experiment_marker).await
     }
   };
   drop(request_streams);
@@ -334,6 +342,7 @@ async fn receive_streams(
   duration: u64,
   fragment_tx: mpsc::Sender<EncodedFragment>,
   monitor: Arc<Mutex<PerformanceMonitor>>,
+  experiment_marker: Option<SharedLoopMarker>,
 ) -> Result<()> {
   info!("Listening for incoming streams...");
 
@@ -363,7 +372,11 @@ async fn receive_streams(
             match object {
               Some(obj) => {
                 let received_at = Instant::now();
-                stats.record_object(obj.location.group, obj.location.object);
+
+                if obj.track_alias == primary_alias {
+                  stats.record_object(obj.location.group, obj.location.object);
+                }
+
                 let label = alias_to_label
                   .get(&obj.track_alias)
                   .map(|s| s.as_str())
@@ -373,6 +386,26 @@ async fn receive_streams(
                   "Received object {}: track={} group={}, object={}",
                   stats.total_received, label, obj.location.group, obj.location.object
                 );
+
+                // Handle experiment loop markers.
+                if extra_alias.as_ref().is_some_and(|(name, alias)| name == "experiment" && *alias == obj.track_alias) {
+                  if let Some(payload) = obj.payload.as_ref() {
+                    match serde_json::from_slice::<LoopMarker>(payload) {
+                      Ok(marker) => {
+                        info!("Video loop {} received: PTS={}", marker.loop_number, marker.start_pts_us);
+
+                        if let Some(shared) = &experiment_marker {
+                          *shared.lock().unwrap() = Some(marker);
+                        }
+                      }
+                      Err(error) => {
+                        warn!("Failed to parse experiment marker: {}", error);
+                      }
+                    }
+                  }
+
+                  break;
+                }
 
                 // Forward video fragments to the decoder.
                 if obj.track_alias == primary_alias {

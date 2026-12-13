@@ -29,6 +29,8 @@ import { CMAFMuxer } from './cmaf-muxer';
 import { logger } from './logger';
 import type { SourceState, PublishStatus } from '../types';
 import { VideoFileSource } from './videoFileSource';
+import { ExperimentPublisher, type LoopMarker } from './experimentPublisher';
+const ENABLE_EXPERIMENT_TRACK = true;
 
 // H.264 High Profile Level 4.0 — resolution and bitrate set at runtime from track settings
 const CAMERA_ENCODER_CONFIG_BASE: Omit<VideoEncoderConfig, 'width' | 'height' | 'bitrate'> = {
@@ -114,6 +116,9 @@ export class Publisher {
   private fileSource: VideoFileSource | null = null;
   public fileStream: MediaStream | null = null;
 
+  private experimentPublisher: ExperimentPublisher | null = null;
+  private experimentChannel: TrackChannel | null = null;
+
   constructor(private config: PublisherConfig) {}
 
   async start(): Promise<void> {
@@ -141,6 +146,10 @@ export class Publisher {
       if (fileConfig) {
         if (!fileConfig.file) {
           throw new Error('No video file selected');
+        }
+
+        if (ENABLE_EXPERIMENT_TRACK) {
+          this.experimentChannel = await this.setupTrack(namespace, 'experiment');
         }
 
         this.fileSource = new VideoFileSource();
@@ -269,6 +278,16 @@ export class Publisher {
     }
     this.videoTracks.clear();
 
+    // Clean up experiment publishing
+    try {
+      this.experimentChannel?.controller.close();
+    } catch {
+      /* ignore */
+    }
+
+    this.experimentChannel = null;
+    this.experimentPublisher = null;
+
     try {
       this.catalogChannel?.controller.close();
     } catch {
@@ -324,6 +343,15 @@ export class Publisher {
     };
     muxer.onSegment = evt => {
       const state = this.videoTracks.get(kind);
+
+      if (kind === 'file') {
+        const marker = this.experimentPublisher?.takeMarker(evt.timestamp);
+
+        if (marker) {
+          this.publishExperimentMarker(marker);
+        }
+      }
+
       if (state) this.enqueueObject(state.channel, evt.data, evt.isKey);
     };
     return muxer;
@@ -405,6 +433,36 @@ export class Publisher {
       channel.controller.enqueue(obj);
     } catch {
       logger.warn('publisher', 'video stream closed, dropping object');
+    }
+  }
+
+  private publishExperimentMarker(marker: LoopMarker): void {
+    const ch = this.experimentChannel;
+
+    if (!ch || this.stopped) return;
+
+    const payload = new TextEncoder().encode(JSON.stringify(marker));
+
+    const obj = MoqtObject.newWithPayload(
+      ch.ftn,
+      new Location(ch.groupId, 0n),
+      1,
+      ObjectForwardingPreference.Subgroup,
+      0n,
+      null,
+      payload,
+    );
+
+    ch.groupId++;
+
+    try {
+      ch.controller.enqueue(obj);
+      logger.info(
+        'publisher',
+        `Published video loop ${marker.loopNumber}: PTS=${marker.startPtsUs}`,
+      );
+    } catch {
+      logger.warn('publisher', 'Failed to publish experiment marker');
     }
   }
 
@@ -514,8 +572,7 @@ export class Publisher {
   private startFileSource(stream: MediaStream): void {
     const state = this.videoTracks.get('file');
     const track = stream.getVideoTracks()[0];
-    if (!state || !track)
-      return;
+    if (!state || !track) return;
 
     const fps = state.config.framerate ?? 10;
     const frameIntervalUs = 1_000_000 / fps;
@@ -525,10 +582,11 @@ export class Publisher {
     let lastInterval = -1;
     let lastKeyframeUs = -keyframeIntervalUs;
 
+    this.experimentPublisher = ENABLE_EXPERIMENT_TRACK ? new ExperimentPublisher() : null;
+
     const processor = this.makeTrackReader(track, frame => {
       try {
-        if (this.stopped)
-          return;
+        if (this.stopped) return;
 
         if (firstTimestampUs === null) {
           firstTimestampUs = frame.timestamp;
@@ -539,17 +597,19 @@ export class Publisher {
         const interval = Math.floor(elapsedUs / frameIntervalUs);
 
         // Only encode one frame per interval
-        if (interval <= lastInterval)
-          return;
+        if (interval <= lastInterval) return;
 
         lastInterval = interval;
 
         const timestamp = Math.round(interval * frameIntervalUs);
 
-        const isKey = (timestamp - lastKeyframeUs) >= keyframeIntervalUs;
+        if (this.fileSource) {
+          this.experimentPublisher?.observeFrame(this.fileSource.currentTime, timestamp);
+        }
 
-        if (isKey)
-          lastKeyframeUs = timestamp;
+        const isKey = timestamp - lastKeyframeUs >= keyframeIntervalUs;
+
+        if (isKey) lastKeyframeUs = timestamp;
 
         const output = new VideoFrame(frame, {
           timestamp,

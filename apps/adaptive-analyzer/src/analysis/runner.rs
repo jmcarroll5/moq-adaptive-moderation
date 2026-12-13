@@ -11,6 +11,11 @@ use super::preprocessor::Preprocessor;
 use std::sync::Mutex;
 use crate::monitoring::performance::PerformanceMonitor;
 use crate::adaptation::controller::AdaptiveController;
+use crate::experiment::controller::ExperimentController;
+
+// both constants used for cycling through models
+const TEST_MODEL_SWITCHING: bool = false;
+const MODEL_SWITCH_INTERVAL: u64 = 100;
 
 pub fn run(
     mut frame_rx: mpsc::Receiver<DecodedFrame>,
@@ -18,6 +23,7 @@ pub fn run(
     mut manager: ModelManager,
     mut controller: AdaptiveController,
     monitor: &Mutex<PerformanceMonitor>,
+    mut experiment: Option<ExperimentController>,
 ) -> Result<()> {
 
     // Select and load the initial model
@@ -27,27 +33,33 @@ pub fn run(
 
     let mut count = 0u64;
 
-    //test adaptive switching by simulating slowdown
-    let mut experiment_start: Option<Instant> = None;
-
     let mut previous_model = manager.active_config().name;
 
     // Receive decoded frames until the channel closes
     while let Some(frame) = frame_rx.blocking_recv() {
-
         let total_start = Instant::now();
 
-
-        //test simulation
-        let experiment_elapsed = experiment_start.get_or_insert_with(Instant::now).elapsed();
-
+        // simulate compute constraints
+        if let Some(experiment) = &mut experiment {
+            experiment.on_frame(frame.pts_us);
+        }
+        let experiment_elapsed = experiment.as_ref().and_then(|e| e.elapsed());
 
         let received_at = frame.received_at;
         let queue_wait = total_start.duration_since(frame.decoded_at);
 
-        // evaluate current performance and adapt model
-        let snapshot = monitor.lock().unwrap().snapshot();
-        controller.evaluate(&snapshot, &mut manager);
+        // testing each model
+        if TEST_MODEL_SWITCHING {
+            if count > 0 && count % MODEL_SWITCH_INTERVAL == 0 {
+                if !manager.upgrade() {
+                    manager.switch_model("yolo26n").expect("Failed to switch model");
+                }
+            }
+        } else {
+            // evaluate current performance and adapt model
+            let snapshot = monitor.lock().unwrap().snapshot();
+            controller.evaluate(&snapshot, &mut manager);
+        }
 
         let model = manager.active_model();
         let config = model.config;
@@ -67,11 +79,10 @@ pub fn run(
         let detections = yolo26::detect(&mut model.session, prepared)?;
 
 
-        // Simulate 4x inference slowdown
+        // Simulate inference slowdown
         let inference_time = inference_start.elapsed();
-        if experiment_elapsed >= Duration::from_secs(20) && experiment_elapsed < Duration::from_secs(60) {
-            std::thread::sleep(inference_time * 3);
-        }
+        ExperimentController::apply_slowdown(experiment_elapsed, inference_time);
+        let analysis_time = total_start.elapsed();
 
 
         let analysis_time = total_start.elapsed();

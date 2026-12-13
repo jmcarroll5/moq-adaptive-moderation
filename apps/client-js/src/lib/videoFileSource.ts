@@ -39,6 +39,10 @@ export class VideoFileSource {
     return this.video.videoHeight;
   }
 
+  get currentTime(): number {
+    return this.video.currentTime;
+  }
+
   stop(): void {
     this.video.pause();
 

@@ -1,0 +1,6 @@
+pub const START_OFFSET_US: i64 = 3_000_000;
+
+pub const EXPERIMENT_DURATION_SECS: u64 = 80;
+pub const SLOWDOWN_START_SECS: u64 = 20;
+pub const SLOWDOWN_END_SECS: u64 = 60;
+pub const SLOWDOWN_MULTIPLIER: u32 = 4;

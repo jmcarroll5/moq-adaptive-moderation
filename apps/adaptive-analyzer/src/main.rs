@@ -6,6 +6,7 @@ mod analysis;
 mod adaptation;
 mod models;
 mod monitoring;
+mod experiment;
 
 use anyhow::Result;
 use clap::Parser;
@@ -29,7 +30,12 @@ use std::sync::{Arc, Mutex};
 use crate::monitoring::performance::{PerformanceMonitor, spawn_reporter};
 use analysis::filter_metadata::PendingMetadata;
 
+use crate::experiment::marker::SharedLoopMarker;
+use crate::experiment::controller::ExperimentController;
+
 const METADATA_CHANNEL_CAPACITY: usize = 32;
+
+const ENABLE_EXPERIMENT: bool = true;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -77,13 +83,22 @@ async fn main() -> Result<()> {
   // initialize and run the decoder
   let (fragment_tx, frame_rx, decoder_task) = decoder::spawn_decoder(init_segment, monitor.clone());
 
+  // initialize experiment
+  let experiment_marker: Option<SharedLoopMarker> = (ENABLE_EXPERIMENT && cli.track_name == "file").then(|| Arc::new(Mutex::new(None)));
+  let experiment = experiment_marker.clone().map(ExperimentController::new);
+
   // start analyzer
   let analysis_monitor = monitor.clone();
-  let analysis_task = tokio::task::spawn_blocking(move || { analysis::runner::run(frame_rx, metadata_tx, manager, controller, &analysis_monitor)});
+  let analysis_task = tokio::task::spawn_blocking(move || { analysis::runner::run(frame_rx, metadata_tx, manager, controller, &analysis_monitor, experiment)});
 
   //subscribe to the video track
-  let config = SubscribeConfig::for_video(cli.namespace, cli.track_name, cli.delivery_mode, cli.duration);
-  let subscription_result = moq::subscriber::run(connection, config, fragment_tx, monitor.clone()).await;
+  let mut config = SubscribeConfig::for_video(cli.namespace, cli.track_name, cli.delivery_mode, cli.duration);
+
+  if ENABLE_EXPERIMENT && config.track_name == "file" {
+    config.extra_track = Some(("experiment".to_string(), 128));
+  }
+
+  let subscription_result = moq::subscriber::run(connection, config, fragment_tx, monitor.clone(), experiment_marker).await;
 
   // Wait for the decoder to finish processing remaining video fragments
   let decoder_result = decoder_task.await?;
