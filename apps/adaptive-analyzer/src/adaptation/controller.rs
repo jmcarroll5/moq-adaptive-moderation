@@ -30,6 +30,15 @@ impl AdaptiveController {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.last_switch_at = None;
+        self.healthy_since = None;
+        self.last_evaluation_at = None;
+        self.last_overload_warning_at = None;
+        self.throughput_start = None;
+        self.latest_throughput = None;
+    }
+
     fn update_throughput(&mut self, snapshot: &PerformanceSnapshot) -> bool {
         // check strategy
         if self.config.strategy != AdaptationStrategy::ThroughputAware {
@@ -87,7 +96,7 @@ impl AdaptiveController {
             }
 
             AdaptationStrategy::ThroughputAware => {
-                fresh_throughput && self.latest_throughput.is_some_and(|sample| sample.published <= sample.received)
+                fresh_throughput && self.latest_throughput.is_some_and(|sample| sample.published < sample.received)
             }
         }
     }

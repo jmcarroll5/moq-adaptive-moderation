@@ -5,17 +5,14 @@ use anyhow::Result;
 use crate::analysis::yolo26;
 use crate::models::manager::ModelManager;
 use crate::media::frame::DecodedFrame;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use super::filter_metadata::{FilterMetadata, FilterAction, DetectionBox, PendingMetadata};
 use super::preprocessor::Preprocessor;
 use std::sync::Mutex;
 use crate::monitoring::performance::PerformanceMonitor;
 use crate::adaptation::controller::AdaptiveController;
 use crate::experiment::controller::ExperimentController;
-
-// both constants used for cycling through models
-const TEST_MODEL_SWITCHING: bool = false;
-const MODEL_SWITCH_INTERVAL: u64 = 100;
+use crate::experiment::config::ENABLE_ADAPTATION;
 
 pub fn run(
     mut frame_rx: mpsc::Receiver<DecodedFrame>,
@@ -41,22 +38,23 @@ pub fn run(
 
         // simulate compute constraints
         if let Some(experiment) = &mut experiment {
-            experiment.on_frame(frame.pts_us);
+            if experiment.on_frame(frame.pts_us) {
+                controller.reset();
+
+                info!("Experiment initial model: {} | Adaptive: {}",
+            manager.active_config().name, ENABLE_ADAPTATION);
+            }
         }
         let experiment_elapsed = experiment.as_ref().and_then(|e| e.elapsed());
 
         let received_at = frame.received_at;
         let queue_wait = total_start.duration_since(frame.decoded_at);
 
-        // testing each model
-        if TEST_MODEL_SWITCHING {
-            if count > 0 && count % MODEL_SWITCH_INTERVAL == 0 {
-                if !manager.upgrade() {
-                    manager.switch_model("yolo26n").expect("Failed to switch model");
-                }
-            }
-        } else {
-            // evaluate current performance and adapt model
+        // evaluate current performance and adapt model
+        let adaptation_enabled = experiment.is_none()
+            || (experiment_elapsed.is_some() && ENABLE_ADAPTATION);
+
+        if adaptation_enabled {
             let snapshot = monitor.lock().unwrap().snapshot();
             controller.evaluate(&snapshot, &mut manager);
         }
@@ -82,8 +80,6 @@ pub fn run(
         // Simulate inference slowdown
         let inference_time = inference_start.elapsed();
         ExperimentController::apply_slowdown(experiment_elapsed, inference_time);
-        let analysis_time = total_start.elapsed();
-
 
         let analysis_time = total_start.elapsed();
 

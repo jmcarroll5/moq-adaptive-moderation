@@ -32,6 +32,7 @@ use analysis::filter_metadata::PendingMetadata;
 
 use crate::experiment::marker::SharedLoopMarker;
 use crate::experiment::controller::ExperimentController;
+use crate::experiment::config as experiment_config;
 
 const METADATA_CHANNEL_CAPACITY: usize = 32;
 
@@ -47,15 +48,31 @@ async fn main() -> Result<()> {
   let connection = MoqConnection::establish(&cli.server, cli.no_cert_validation, cli.transport).await?;
 
   // initialize model manager
-  let manager = tokio::task::spawn_blocking(|| {
-    ModelManager::new(MODELS, "yolo26n")
+  let experiment_enabled = ENABLE_EXPERIMENT && cli.track_name == "file";
+  // set initial model
+  let initial_model = if experiment_enabled {
+    experiment_config::STARTING_MODEL
+  } else {
+    "yolo26n"
+  };
+
+  // Initialize model manager
+  let manager = tokio::task::spawn_blocking(move || {
+    ModelManager::new(MODELS, initial_model)
   }).await??;
 
   // Initialize adaptive controller
-  let controller_config = ControllerConfig {
-    strategy: AdaptationStrategy::ThroughputAware,
-    ..ControllerConfig::default()
+  // Initialize adaptive controller
+  let controller_config = if experiment_enabled {
+    experiment_config::controller_config()
+  } else {
+    ControllerConfig {
+      strategy: AdaptationStrategy::ThroughputAware,
+      ..ControllerConfig::default()
+    }
   };
+  info!("Experiment enabled: {}", experiment_enabled);
+  info!("Initial model: {}", initial_model);
   info!("Adaptation strategy: {:?}", controller_config.strategy);
   let controller = AdaptiveController::new(controller_config);
 
@@ -84,7 +101,7 @@ async fn main() -> Result<()> {
   let (fragment_tx, frame_rx, decoder_task) = decoder::spawn_decoder(init_segment, monitor.clone());
 
   // initialize experiment
-  let experiment_marker: Option<SharedLoopMarker> = (ENABLE_EXPERIMENT && cli.track_name == "file").then(|| Arc::new(Mutex::new(None)));
+  let experiment_marker: Option<SharedLoopMarker> = experiment_enabled.then(|| Arc::new(Mutex::new(None)));
   let experiment = experiment_marker.clone().map(ExperimentController::new);
 
   // start analyzer
@@ -94,7 +111,7 @@ async fn main() -> Result<()> {
   //subscribe to the video track
   let mut config = SubscribeConfig::for_video(cli.namespace, cli.track_name, cli.delivery_mode, cli.duration);
 
-  if ENABLE_EXPERIMENT && config.track_name == "file" {
+  if experiment_enabled {
     config.extra_track = Some(("experiment".to_string(), 128));
   }
 
