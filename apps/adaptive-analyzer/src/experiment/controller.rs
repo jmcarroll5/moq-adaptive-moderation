@@ -63,7 +63,7 @@ impl ExperimentController {
     }
     pub fn apply_slowdown(elapsed: Option<Duration>, inference_time: Duration) {
         if let Some(elapsed) = elapsed {
-            if elapsed >= Duration::from_secs(SLOWDOWN_START_SECS) && elapsed < Duration::from_secs(SLOWDOWN_END_SECS) {
+            if elapsed >= Duration::from_secs(SLOWDOWN_START_SECS) && elapsed < Duration::from_secs(settings().slowdown_end_secs) {
                 std::thread::sleep(inference_time * (SLOWDOWN_MULTIPLIER - 1));
             }
         }

@@ -42,4 +42,8 @@ pub struct Cli {
   /// Disable TLS certificate verification (development only)
   #[arg(long, default_value_t = false)]
   pub no_cert_validation: bool,
+
+  /// Enable experimental analysis and data collection
+  #[arg(long, default_value_t = false)]
+  pub experiment: bool,
 }

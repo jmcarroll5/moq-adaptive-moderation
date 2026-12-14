@@ -36,8 +36,6 @@ use crate::experiment::config as experiment_config;
 
 const METADATA_CHANNEL_CAPACITY: usize = 32;
 
-const ENABLE_EXPERIMENT: bool = true;
-
 #[tokio::main]
 async fn main() -> Result<()> {
   init_logging();
@@ -48,10 +46,15 @@ async fn main() -> Result<()> {
   let connection = MoqConnection::establish(&cli.server, cli.no_cert_validation, cli.transport).await?;
 
   // initialize model manager
-  let experiment_enabled = ENABLE_EXPERIMENT && cli.track_name == "file";
+  let experiment_enabled = cli.experiment && cli.track_name == "file";
+  if experiment_enabled {
+    experiment::recorder::initialize();
+    info!("Experiment configuration: {:?}", experiment_config::settings());
+  }
+
   // set initial model
   let initial_model = if experiment_enabled {
-    experiment_config::STARTING_MODEL
+    experiment_config::settings().starting_model.as_str()
   } else {
     "yolo26n"
   };

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use crate::monitoring::performance::PerformanceMonitor;
 use crate::media::frame::VideoObjectId;
 use crate::analysis::filter_metadata::PendingMetadata;
+use crate::experiment::recorder;
 
 const TRACK_NAME: &str = "filter";
 const TRACK_ALIAS: u64 = 1;
@@ -126,6 +127,10 @@ pub async fn run(
         let source = VideoObjectId { group_id, object_id };
         monitor.lock().unwrap().record_published(source, publishing_time, total_latency);
 
+        recorder::event(published_at, format_args!("PUB,{},{},{:.3}",
+           group_id,
+           object_id,
+           total_latency.map(|d| d.as_secs_f64() * 1000.0).unwrap_or(f64::NAN)));
         //increment counter for simulating slowdown
         // published_count += 1;
 

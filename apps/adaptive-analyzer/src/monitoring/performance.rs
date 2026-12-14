@@ -6,6 +6,7 @@ use tokio::task::JoinHandle;
 use tracing::info;
 
 use crate::media::frame::VideoObjectId;
+use crate::experiment::recorder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProcessingStage {
@@ -116,6 +117,8 @@ impl PerformanceMonitor {
     }
 
     pub fn record_received(&mut self, source: VideoObjectId, received_at: Instant) {
+        recorder::event(received_at, format_args!("RX,{},{}", source.group_id, source.object_id));
+
         self.total_received += 1;
 
         self.pending_objects.entry(source).or_insert(PendingObject {
@@ -159,6 +162,8 @@ impl PerformanceMonitor {
     pub fn record_discarded(&mut self, source: VideoObjectId) {
         if self.pending_objects.remove(&source).is_some() {
             self.total_discarded += 1;
+
+            recorder::event(Instant::now(), format_args!("DROP,{},{}", source.group_id, source.object_id));
         }
     }
 

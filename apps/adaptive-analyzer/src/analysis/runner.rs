@@ -13,6 +13,8 @@ use crate::monitoring::performance::PerformanceMonitor;
 use crate::adaptation::controller::AdaptiveController;
 use crate::experiment::controller::ExperimentController;
 use crate::experiment::config::ENABLE_ADAPTATION;
+use crate::experiment::config::settings;
+use crate::experiment::recorder;
 
 pub fn run(
     mut frame_rx: mpsc::Receiver<DecodedFrame>,
@@ -41,8 +43,12 @@ pub fn run(
             if experiment.on_frame(frame.pts_us) {
                 controller.reset();
 
+                if let Some(source) = frame.source {
+                    recorder::event(total_start, format_args!("START,{},{},{}", frame.pts_us.unwrap(), source.group_id, source.object_id));
+                }
+
                 info!("Experiment initial model: {} | Adaptive: {}",
-            manager.active_config().name, ENABLE_ADAPTATION);
+            manager.active_config().name, settings().adaptive);
             }
         }
         let experiment_elapsed = experiment.as_ref().and_then(|e| e.elapsed());
@@ -52,7 +58,7 @@ pub fn run(
 
         // evaluate current performance and adapt model
         let adaptation_enabled = experiment.is_none()
-            || (experiment_elapsed.is_some() && ENABLE_ADAPTATION);
+            || (experiment_elapsed.is_some() && settings().adaptive);
 
         if adaptation_enabled {
             let snapshot = monitor.lock().unwrap().snapshot();
@@ -82,6 +88,17 @@ pub fn run(
         ExperimentController::apply_slowdown(experiment_elapsed, inference_time);
 
         let analysis_time = total_start.elapsed();
+
+        if let Some(source) = source {
+            recorder::event(total_start, format_args!("ANALYZED,{},{},{},{},{},{:.3},{:.3}",
+                  source.group_id,
+                  source.object_id,
+                  pts_us.map(|pts| pts.to_string()).unwrap_or_default(),
+                  config.name,
+                  u8::from(!detections.is_empty()),
+                  inference_time.as_secs_f64() * 1000.0,
+                  analysis_time.as_secs_f64() * 1000.0));
+        }
 
         if config.name != previous_model {
             info!("First frame after switch: {} -> {} | Analysis time: {:?}", previous_model, config.name, analysis_time);

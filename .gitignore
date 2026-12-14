@@ -246,4 +246,6 @@ tools/perf-test.env
 # Pretrained model weights
 apps/adaptive-analyzer/models/*.onnx
 
+/apps/adaptive-analyzer/experiments/
+
 .idea/
